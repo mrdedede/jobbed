@@ -1527,12 +1527,17 @@ class FakeRenderer:
     suite exercises the wiring without Playwright installed.
     """
 
-    def __init__(self, html=None):
+    def __init__(self, html=None, json_bodies=()):
         self.html = html
+        self.json_bodies = list(json_bodies)
         self.calls = []
 
-    async def __call__(self, url: str):
+    async def __call__(self, url: str, on_json=None):
         self.calls.append(url)
+
+        if on_json is not None:
+            for body in self.json_bodies:
+                on_json(body)
 
         return self.html
 
@@ -1582,6 +1587,43 @@ async def test_rendered_via_is_not_links_so_a_browser_only_board_stays_visible()
     )
 
     assert all(job.via == "rendered" for job in await made.scrape_board())
+
+
+#: A listing the page's own XHR returned: no anchors anywhere in the DOM.
+LISTING_JSON = (
+    '{"jobs": [{"title": "Chef de projet", "location": "Lyon",'
+    ' "url": "/offres/8142223"},'
+    ' {"title": "Dev senior", "location": "Paris",'
+    ' "url": "/offres/8142224"}]}'
+)
+#: The same page's menu data: title/url pairs with no posting fields.
+MENU_JSON = '{"nav": [{"name": "Accueil", "url": "/"}]}'
+
+
+async def test_a_listing_that_only_arrives_as_json_is_recovered():
+    """The browser saw the listing as an XHR body, not as anchors."""
+    made = board(
+        {"https://acme.fr/jobs": SHELL_PAGE},
+        render=FakeRenderer(SHELL_PAGE, json_bodies=[LISTING_JSON, MENU_JSON]),
+    )
+
+    jobs = await made.scrape_board()
+
+    assert [job.title for job in jobs] == ["Chef de projet", "Dev senior"]
+    assert all(job.via == "rendered" for job in jobs)
+    assert jobs[0].url == "https://acme.fr/offres/8142223"
+
+
+async def test_json_is_not_read_when_the_anchors_already_gave_jobs():
+    made = board(
+        {"https://acme.fr/jobs": SHELL_PAGE},
+        render=FakeRenderer(BOARD_PAGE, json_bodies=[LISTING_JSON]),
+    )
+
+    jobs = await made.scrape_board()
+
+    assert [job.title for job in jobs] == ["Chef de projet", "Dev senior"]
+    assert all(job.url.startswith("https://acme.fr/jobs/") for job in jobs)
 
 
 async def test_a_failed_render_yields_nothing_rather_than_raising():

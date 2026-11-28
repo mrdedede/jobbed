@@ -34,8 +34,12 @@ if TYPE_CHECKING:
 MAX_DEPTH = 12
 MAX_RECORDS = 2_000
 
-_TITLE_KEYS = ("title", "name", "jobtitle", "job_title", "posting_title")
-_URL_KEYS = ("url", "href", "link", "joburl", "job_url", "permalink")
+# `text` and `hostedUrl` are Lever's posting fields (Didomi's careers page
+# loads them from its own origin). Both are generic enough to appear in CMS
+# blocks too, so a record is still kept only if it passes the posting filter.
+_TITLE_KEYS = ("title", "name", "jobtitle", "job_title", "posting_title", "text")
+_URL_KEYS = ("url", "href", "link", "joburl", "job_url", "permalink",
+             "hostedUrl")
 
 #: Fields only a posting carries. A title/url pair alone is any menu item or
 #: image: Apple's globalNavData ({"name": "mac", "url": "/mac/"}) and join.com
@@ -213,21 +217,55 @@ async def scrape_inline_json(board: "Board", html: Optional[str] = None) -> List
         if parsed is None:
             continue
 
-        for record in _find_records(parsed):
-            url = urljoin(
-                board.url,
-                record[next(k for k in _URL_KEYS if record.get(k))],
-            )
+        jobs.extend(_jobs_from_parsed(board, parsed))
 
-            if not (job_href_matches(url, board.ats, JOB_PATH)
-                    or _POSTING_KEYS & {key.lower() for key in record}):
-                continue
+    return jobs
 
-            jobs.append(Job(
-                company=board.company_name,
-                title=record[next(k for k in _TITLE_KEYS if record.get(k))],
-                url=url,
-                via="inline_json",
-            ))
+
+def scrape_json_payloads(board: "Board", bodies: List[str]) -> List[Job]:
+    """Extract jobs from whole JSON response bodies, e.g. XHRs a browser made.
+
+    Same record rules as the inline `<script>` case: a body that is not a
+    listing (analytics, config, menus) yields nothing because its records
+    fail the posting filter.
+
+    Args:
+        board: Board the bodies belong to; supplies company, URL base and ATS.
+        bodies: Raw response texts, in the order they were captured.
+
+    Returns:
+        List of Job results with via="inline_json".
+    """
+    jobs: List[Job] = []
+
+    for body in bodies:
+        parsed = _extract_json(body)
+
+        if parsed is not None:
+            jobs.extend(_jobs_from_parsed(board, parsed))
+
+    return jobs
+
+
+def _jobs_from_parsed(board: "Board", parsed: object) -> List[Job]:
+    """Turn one parsed JSON document into Jobs, filtering to posting records."""
+    jobs: List[Job] = []
+
+    for record in _find_records(parsed):
+        url = urljoin(
+            board.url,
+            record[next(k for k in _URL_KEYS if record.get(k))],
+        )
+
+        if not (job_href_matches(url, board.ats, JOB_PATH)
+                or _POSTING_KEYS & {key.lower() for key in record}):
+            continue
+
+        jobs.append(Job(
+            company=board.company_name,
+            title=record[next(k for k in _TITLE_KEYS if record.get(k))],
+            url=url,
+            via="inline_json",
+        ))
 
     return jobs

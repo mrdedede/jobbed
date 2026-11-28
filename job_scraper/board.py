@@ -25,6 +25,7 @@ from job_scraper.strategies import (
     VENDOR_SCRAPERS,
     scrape_feed,
     scrape_inline_json,
+    scrape_json_payloads,
     scrape_links,
     scrape_sitemap,
     scrape_wordpress,
@@ -473,7 +474,8 @@ class Board:
         if self.render is None:
             return []
 
-        html = await self.render(self.url)
+        captured: List[str] = []
+        html = await self.render(self.url, on_json=captured.append)
         self.render_ran, self.rendered_html = True, html
 
         if not html:
@@ -486,6 +488,14 @@ class Board:
             replace(job, via="rendered")
             for job in await scrape_links(self, html=html)
         ]
+
+        # The page's own JSON requests, when the anchors gave nothing. Same
+        # via: the browser is what fetched them, so "rendered" is still true.
+        if not jobs:
+            jobs = [
+                replace(job, via="rendered")
+                for job in scrape_json_payloads(self, captured)
+            ]
 
         # Some embeds exist only once scripts run (Lille Métropole's Gestmax
         # frame). The frame itself is fetched plainly, so the child's `via`

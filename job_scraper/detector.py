@@ -1248,7 +1248,9 @@ KNOWN_DOMAINS: frozenset = frozenset(
 # failing a test run.
 
 
-Renderer = Callable[[str], Awaitable[Optional[str]]]
+# Takes the URL, and optionally on_json to receive the page's JSON responses.
+# Callers that pass only the URL (the detector) get the HTML alone.
+Renderer = Callable[..., Awaitable[Optional[str]]]
 
 
 #: What the detector introduces itself as. Per request, not per client: the

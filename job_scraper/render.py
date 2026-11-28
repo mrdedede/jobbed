@@ -63,6 +63,15 @@ _PAGER = ('a[rel="next"], [aria-label*="next" i], '
 #: Resource types nobody reads the listing from.
 BLOCKED_TYPES = {"image", "font", "media"}
 
+#: Requests whose JSON bodies may hold a listing: what a page's own script
+#: asks for after load. A document's JSON is not one, so it is not kept.
+JSON_RESOURCE_TYPES = {"xhr", "fetch"}
+
+#: Captured responses per page, and bytes per body. Caps, not tuned values:
+#: a page that fetches more than this is a tracker farm, not a listing.
+MAX_JSON_RESPONSES = 50
+MAX_JSON_BYTES = 1_000_000
+
 #: Something that changes while a listing is being built and not after.
 _SIGNATURE_JS = ("document.body ? document.body.innerHTML.length + ':' + "
                  "document.querySelectorAll('a').length : ''")
@@ -140,8 +149,16 @@ class RenderPool:
 
             return self._browser
 
-    async def render(self, url: str) -> Optional[str]:
+    async def render(self, url: str,
+                     on_json: Optional[Callable[[str], None]] = None
+                     ) -> Optional[str]:
         """Load a page and return its settled HTML.
+
+        Args:
+            url: Page to load.
+            on_json: Called with the text of each XHR/fetch JSON response the
+                page made while loading, in order. Those bodies are the data
+                behind a client-side listing, which the HTML alone lacks.
 
         Returns:
             Rendered HTML, or None if the browser is unavailable or the page
@@ -158,7 +175,7 @@ class RenderPool:
                     browser = await self._get_browser(stale=browser if attempt
                                                       else None)
 
-                    return await self._render_once(browser, url)
+                    return await self._render_once(browser, url, on_json)
                 except Exception:
                     # Retry once, and only if the browser itself went away;
                     # a page that just fails stays failed.
@@ -168,12 +185,19 @@ class RenderPool:
 
             return None
 
-    async def _render_once(self, browser, url: str) -> str:
+    async def _render_once(self, browser, url: str,
+                           on_json: Optional[Callable[[str], None]] = None
+                           ) -> str:
         context = await browser.new_context(service_workers="block")
 
         try:
             await context.route("**/*", _block_heavy)
             page = await context.new_page()
+
+            # Responses are collected as they arrive and their bodies read
+            # only after the walk: a body is gone once the context closes.
+            responses: list = []
+            page.on("response", lambda response: _keep_json(responses, response))
             # CDP cache off: a plain context still lets Chromium serve cached
             # responses within one load, which makes a re-scraped board look
             # unchanged.
@@ -192,7 +216,12 @@ class RenderPool:
             # Every page read, not just the last: "next" replaces the list
             # where scroll and "load more" grow it. dedupe() collapses the
             # overlap the growing kind leaves behind.
-            return "\n".join(await _walk(page))
+            html = "\n".join(await _walk(page))
+
+            if on_json is not None:
+                await _emit_json(responses, on_json)
+
+            return html
         finally:
             await context.close()
 
@@ -217,6 +246,35 @@ async def _block_heavy(route) -> None:
         await route.abort()
     else:
         await route.continue_()
+
+
+def _keep_json(responses: list, response) -> None:
+    """Note a response if it is a page-script JSON fetch within the cap."""
+    if len(responses) >= MAX_JSON_RESPONSES:
+        return
+
+    if response.request.resource_type not in JSON_RESOURCE_TYPES:
+        return
+
+    if "json" in response.headers.get("content-type", "").lower():
+        responses.append(response)
+
+
+async def _emit_json(responses: list, on_json: Callable[[str], None]) -> None:
+    """Hand each kept body to `on_json`. A body that cannot be read is skipped.
+
+    Playwright refuses to return a body for some responses (redirects, ones
+    the page aborted mid-stream); one unreadable response must not cost the
+    others, nor the rendered HTML they came with.
+    """
+    for response in responses:
+        try:
+            text = await response.text()
+        except Exception:
+            continue
+
+        if text and len(text) <= MAX_JSON_BYTES:
+            on_json(text)
 
 
 async def _walk(page) -> list:

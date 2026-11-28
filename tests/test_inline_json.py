@@ -128,3 +128,36 @@ async def test_a_record_missing_either_key_is_skipped():
 
     assert len(jobs) == 1
     assert jobs[0].title == "Complete"
+
+
+def test_json_payloads_keep_postings_and_drop_menus():
+    from job_scraper.strategies.inline_json import scrape_json_payloads
+
+    listing = (
+        '{"results": [{"title": "Testeur QA", "location": "Lyon",'
+        ' "url": "/offres/550272"}]}'
+    )
+    menu = '{"items": [{"name": "Accueil", "url": "/"}]}'
+
+    jobs = scrape_json_payloads(board(""), [menu, listing])
+
+    assert [(job.title, job.url) for job in jobs] == [
+        ("Testeur QA", "https://acme.fr/offres/550272")
+    ]
+    assert all(job.via == "inline_json" for job in jobs)
+
+
+def test_lever_fields_are_read_but_a_bare_text_block_is_not():
+    from job_scraper.strategies.inline_json import scrape_json_payloads
+
+    lever = (
+        '[{"id": "0b22", "text": "Account Executive", "country": "US",'
+        ' "hostedUrl": "https://jobs.lever.co/didomi/0b22"}]'
+    )
+    cms_block = '{"blocks": [{"text": "Join us", "url": "/about"}]}'
+
+    jobs = scrape_json_payloads(board(""), [cms_block, lever])
+
+    assert [(job.title, job.url) for job in jobs] == [
+        ("Account Executive", "https://jobs.lever.co/didomi/0b22")
+    ]

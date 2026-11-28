@@ -37,14 +37,40 @@ class FakeMouse:
         pass
 
 
+class FakeResponse:
+    """A response as Playwright hands it to a `response` listener."""
+
+    def __init__(self, resource_type, content_type, text, unreadable=False):
+        self.request = FakeRequest(resource_type)
+        self.headers = {"content-type": content_type}
+        self._text, self._unreadable = text, unreadable
+
+    async def text(self):
+        if self._unreadable:
+            raise RuntimeError("no body for this response")
+
+        return self._text
+
+
 class FakePage:
     def __init__(self, browser, context):
         self.browser, self.context = browser, context
         self.mouse = FakeMouse()
         self.url = None
+        self._on_response = None
+
+    def on(self, event, handler):
+        if event == "response":
+            self._on_response = handler
 
     async def goto(self, url, **kwargs):
         self.url = url
+
+        # The page's requests happen while it loads, so the listener sees
+        # them before the walk starts.
+        for response in self.browser.responses:
+            if self._on_response is not None:
+                self._on_response(response)
 
         if self.browser.die_on and url in self.browser.die_on:
             self.browser.connected = False
@@ -86,8 +112,9 @@ class FakeContext:
 
 
 class FakeBrowser:
-    def __init__(self, die_on=()):
+    def __init__(self, die_on=(), responses=()):
         self.die_on = set(die_on)
+        self.responses = list(responses)
         self.connected = True
         self.open_contexts = 0
         self.peak = 0
@@ -256,3 +283,73 @@ def test_pager_text_matches_pagers_and_not_job_titles():
     assert pager("Load more") and pager("  Suivant › ") and pager("Next")
     assert not pager("NextGen Engineer")
     assert not pager("Load more jobs about Python")
+
+
+LISTING = '{"results": [{"title": "Dev", "url": "/jobs/1"}]}'
+
+
+async def test_page_json_is_handed_over_in_order_and_documents_are_not():
+    browser = FakeBrowser(responses=[
+        FakeResponse("xhr", "application/json", LISTING),
+        FakeResponse("document", "application/json", "{}"),
+        FakeResponse("fetch", "application/json; charset=utf-8", '{"a": 2}'),
+        FakeResponse("xhr", "text/html", "<p>not json</p>"),
+    ])
+    bodies = []
+
+    async with pool_with(browser) as pool:
+        html = await pool.render("https://a.test/", on_json=bodies.append)
+
+    assert bodies == [LISTING, '{"a": 2}']
+    assert html is not None
+
+
+async def test_an_unreadable_body_is_skipped_not_fatal():
+    browser = FakeBrowser(responses=[
+        FakeResponse("xhr", "application/json", "", unreadable=True),
+        FakeResponse("xhr", "application/json", LISTING),
+    ])
+    bodies = []
+
+    async with pool_with(browser) as pool:
+        html = await pool.render("https://a.test/", on_json=bodies.append)
+
+    assert bodies == [LISTING]
+    assert html == "<html>https://a.test/</html>"
+
+
+async def test_an_oversized_body_is_skipped():
+    huge = "[" + "1," * render.MAX_JSON_BYTES + "1]"
+    browser = FakeBrowser(responses=[
+        FakeResponse("xhr", "application/json", huge),
+        FakeResponse("xhr", "application/json", LISTING),
+    ])
+    bodies = []
+
+    async with pool_with(browser) as pool:
+        await pool.render("https://a.test/", on_json=bodies.append)
+
+    assert bodies == [LISTING]
+
+
+async def test_json_is_capped_per_page():
+    browser = FakeBrowser(responses=[
+        FakeResponse("xhr", "application/json", "{}")
+        for _ in range(render.MAX_JSON_RESPONSES + 10)
+    ])
+    bodies = []
+
+    async with pool_with(browser) as pool:
+        await pool.render("https://a.test/", on_json=bodies.append)
+
+    assert len(bodies) == render.MAX_JSON_RESPONSES
+
+
+async def test_render_without_a_callback_still_returns_html():
+    browser = FakeBrowser(responses=[
+        FakeResponse("xhr", "application/json", LISTING),
+    ])
+
+    async with pool_with(browser) as pool:
+        assert await pool.render("https://a.test/") == (
+            "<html>https://a.test/</html>")

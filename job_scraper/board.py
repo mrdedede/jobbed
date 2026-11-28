@@ -30,6 +30,7 @@ from job_scraper.strategies import (
     scrape_sitemap,
     scrape_wordpress,
 )
+from job_scraper.strategies.links import read_missing_titles
 from job_scraper.urls import ats_from_host
 
 
@@ -126,10 +127,29 @@ IFRAME_NOISE = (
     "linkedin.com", "embedly.com", "addtoany.com", "stripe.com",
     "captcha-delivery.com", "company-target.com", "tree-nation.com",
     "hs-sites",
+    # Found in the 48-page iframe probe: review and social widgets, marketing
+    # and form tools, login pages, media players, a map embed, and a
+    # Framer/design-tool editor. None of them ever held a listing.
+    "trustpilot.com", "twitter.com", "facebook.com", "instagram.com",
+    "tiktok.com", "soundcloud.com", "spotify.com", "gstatic.com",
+    "googleapis.com", "hubspot.com", "pipedrive.com", "typeform.com",
+    "tally.so", "jotform.com", "calendly.com", "pardot.com", "marketo.com",
+    "mktoweb.com", "wistia.com", "framer.com", "ausha.co", "atlist.com",
+    "login.microsoftonline.com",
 )
 
 #: Listing iframes followed per board. Each costs a detection and a fetch.
 MAX_IFRAMES = 3
+
+#: Listing page per ATS, for platforms whose homepage lists few or no postings.
+#: Talentsoft pages hold 10 postings each, and the pager (?page=N&LCID=1036)
+#: wraps after the last one, so the walk stops when a page adds nothing new.
+ATS_LISTING_PATHS = {
+    ATSName.TALENTSOFT: "/offre-de-emploi/liste-toutes-offres.aspx",
+}
+#: Pages walked per listing: 1,000 postings at 10 a page. Ministère's pager
+#: was still producing new postings at page 100, so this cap is hit there.
+MAX_LISTING_PAGES = 100
 
 
 def listing_iframes(html: str, base_url: str) -> List[str]:
@@ -283,8 +303,8 @@ class Board:
             return self.board_jobs
 
         for strategy in (self._feed, self._wordpress, self._sitemap,
-                         self._links, self._inline_json, self._linked_ats,
-                         self._iframes, self._rendered):
+                         self._ats_listing, self._links, self._inline_json,
+                         self._linked_ats, self._iframes, self._rendered):
             jobs = await strategy()
 
             if jobs:
@@ -348,6 +368,45 @@ class Board:
                 return jobs
 
         return []
+
+    async def _ats_listing(self) -> List[Job]:
+        """Read every page of a detected ATS's listing, until the pager runs out.
+
+        Returns:
+            Homepage links plus every listing page's postings, deduplicated by
+            URL. Empty if this board's ATS has no listing path.
+        """
+        path = ATS_LISTING_PATHS.get(self.ats)
+
+        if not path:
+            return []
+
+        # The homepage's own links come first: a listing page can lack a posting
+        # the homepage shows (Ministère: one of its postings is on the homepage
+        # only). This strategy runs ahead of _links, so it must carry them.
+        jobs: List[Job] = await scrape_links(self)
+        seen = {job.url for job in jobs}
+
+        for number in range(1, MAX_LISTING_PAGES + 1):
+            # Page 1 as the site links it from its own navigation; later pages
+            # as its pager does. Checked on five Talentsoft tenants.
+            query = "?all=1&mode=layer" if number == 1 else (
+                f"?page={number}&LCID=1036")
+            html = await fetch(self.session, urljoin(self.url, path + query))
+
+            if not html:
+                break
+
+            new = [job for job in await scrape_links(self, html=html)
+                   if job.url not in seen]
+
+            if not new:
+                break
+
+            seen.update(job.url for job in new)
+            jobs.extend(new)
+
+        return jobs
 
     async def _linked_ats(self) -> List[Job]:
         """The ATS the page links or embeds, read through its vendor path.
@@ -441,7 +500,7 @@ class Board:
         Returns:
             List of Job results, or empty list if no job-like anchors found.
         """
-        return await scrape_links(self)
+        return await read_missing_titles(self.session, await scrape_links(self))
 
     async def _inline_json(self) -> List[Job]:
         """Try reading postings out of an inline `<script>` JSON blob.
@@ -486,7 +545,8 @@ class Board:
         # under a browser has to stay visibly distinct from one that does not.
         jobs = [
             replace(job, via="rendered")
-            for job in await scrape_links(self, html=html)
+            for job in await read_missing_titles(
+                self.session, await scrape_links(self, html=html))
         ]
 
         # The page's own JSON requests, when the anchors gave nothing. Same

@@ -162,6 +162,48 @@ def posting_fields(html: str) -> Tuple[Optional[str], Optional[str]]:
     return None, None
 
 
+#: A title that is only an id: Avanade's R00342275, a bare 10-digit number.
+_ID_TITLE = re.compile(r"[A-Za-z]{0,3}[-_]?\d{4,}")
+
+
+def is_id_title(title: Optional[str]) -> bool:
+    """True when a title says nothing a reader could use: empty, or an id."""
+    text = (title or "").strip()
+
+    return not text or bool(_ID_TITLE.fullmatch(text))
+
+
+def page_title(html: str) -> Optional[str]:
+    """The title a posting page states for itself.
+
+    Order: JSON-LD JobPosting, then og:title, then the first h1. The page's
+    <title> is left out: it carries a site suffix ("... | Avanade").
+
+    Args:
+        html: Posting HTML.
+
+    Returns:
+        The title, or None if the page states none.
+    """
+    title, _ = posting_fields(html)
+
+    if title:
+        return title
+
+    soup = BeautifulSoup(html, "html.parser")
+    og = soup.find("meta", attrs={"property": "og:title"})
+
+    if og and (og.get("content") or "").strip():
+        return og["content"].strip()
+
+    h1 = soup.find("h1")
+
+    if h1 and h1.get_text(" ", strip=True):
+        return h1.get_text(" ", strip=True)
+
+    return None
+
+
 async def _detail(session, url: str) -> Tuple[Optional[str], Optional[str]]:
     """Fetch one posting and read its structured fields.
 
@@ -177,7 +219,14 @@ async def _detail(session, url: str) -> Tuple[Optional[str], Optional[str]]:
     if not html:
         return None, None
 
-    return await asyncio.to_thread(posting_fields, html)
+    title, place = await asyncio.to_thread(posting_fields, html)
+
+    # Only an id slug is worth a page's own heading: a readable slug is already
+    # a title, and the page's heading can be a site name.
+    if not title and is_id_title(title_from_url(url)):
+        title = await asyncio.to_thread(page_title, html)
+
+    return title, place
 
 
 async def scrape_sitemap(board: "Board") -> List[Job]:

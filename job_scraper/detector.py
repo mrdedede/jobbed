@@ -552,6 +552,7 @@ class ATSName(StrEnum):
     RADANCY = auto()
     AVATURE = auto()
     HIBOB = auto()
+    GOHIRE = auto()
     SOFTGARDEN = auto()
     NJOYN = auto()
     DIGITALRECRUITERS = auto()
@@ -1153,6 +1154,12 @@ ATS_REGISTRY: Tuple[ATS, ...] = (
         hosts=("avature.net",),
         assets=("avature.net", "avacdn.net"),
         terms=("avature",),
+    ),
+    ATS(
+        name=ATSName.GOHIRE,
+        hosts=("gohire.io",),
+        assets=("gohire.io",),
+        terms=("gohire",),
     ),
     ATS(
         name=ATSName.HIBOB,

@@ -183,3 +183,37 @@ class TestAtsFromHost:
 
     def test_junk_does_not_raise(self):
         assert ats_from_host("not a url") is None
+
+
+def test_avature_reads_both_tenant_path_shapes_but_not_a_policy_page():
+    from job_scraper.detector import ATSName
+    from job_scraper.strategies.links import JOB_PATH
+    from job_scraper.urls import job_href_matches
+
+    def match(url):
+        return bool(job_href_matches(url, ATSName.AVATURE, JOB_PATH))
+
+    assert match("https://x.test/externaljobs/jobdetail/12345")
+    assert match("https://www.avanade.com/en/career/job-details/R00342275")
+    assert not match("https://www.avanade.com/en/career/job-details")
+    assert not match("https://www.avanade.com/en/career/life-at-avanade")
+
+
+def test_gohire_reads_job_links_on_its_own_host_only():
+    from job_scraper.detector import ATSName
+    from job_scraper.strategies.links import JOB_PATH
+    from job_scraper.urls import job_href_matches
+
+    job = "https://jobs.gohire.io/stellar-telecommunications-exqijevs/senior-software-engineer-298988/"
+
+    assert job_href_matches(job, ATSName.GOHIRE, JOB_PATH)
+    assert not job_href_matches("https://jobs.gohire.io/stellar-telecommunications-exqijevs/", ATSName.GOHIRE, JOB_PATH)
+
+
+def test_gohire_title_loses_its_posted_date():
+    import re
+    from job_scraper.strategies.links import GOHIRE_POSTED
+
+    label = "Senior Software Engineer Bruges, France Posted 16 October, 2026"
+
+    assert GOHIRE_POSTED.sub("", label) == "Senior Software Engineer Bruges, France"

@@ -46,6 +46,13 @@ VENDOR_NOTES: Dict[ATSName, str] = {
         "No public feed found; hosted board is server-rendered."
     ),
     ATSName.SOFTGARDEN: "No public feed found.",
+    ATSName.GOHIRE: (
+        "Probed 2026-11-28 (jobs.gohire.io/stellar-telecommunications-"
+        "exqijevs/): server-rendered, every posting an anchor of the form "
+        "/<company>/<job slug>-<id>/, with 'Posted <date>' in its label. No "
+        "public feed found. Served by the JOB_PATH[GOHIRE] link rule, which "
+        "strips the date from the title in links.scrape_links."
+    ),
     ATSName.HIBOB: (
         "No public feed found, and no JOB_PATH row either: the corpus "
         "fixtures carry zero same-host job anchors, so the listing is "

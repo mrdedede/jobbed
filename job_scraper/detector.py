@@ -40,7 +40,10 @@ ATS_CAP = 100
 MAX_ELEMENTS = 20_000
 MAX_ANCHORS = 500
 
-_SCRIPT_URL_RE = re.compile(r"""https?://[^\s"'<>\\)]+""")
+# Brackets are excluded: inline JS regex literals like https://[a-z0-9-]+ match
+# this scan, and urlparse rejects them ("Invalid IPv6 URL"), which aborted the
+# whole detection for the board.
+_SCRIPT_URL_RE = re.compile(r"""https?://[^\s"'<>\\)\[\]]+""")
 
 # Generic web infrastructure: CDNs, analytics, consent, social. Used only to
 # keep the unknown-vendor report readable; never affects scoring.

@@ -45,20 +45,57 @@ def _extract_slug(board_url: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
-async def _search(session, filters: str) -> List[dict]:
+#: Algolia will not return past 1,000 hits for one query (paginationLimitedTo),
+#: whatever nbHits says: Ministère de l'Intérieur has 1,435 postings and paging
+#: stopped at 1,000. Past that cap a search is split by publication time.
+_PAGE_CAP = 1000
+
+#: Upper bound for published_at_timestamp; any posting is older than this.
+_TIME_END = 2 ** 40
+
+
+async def _query(session, filters: str) -> tuple:
+    """One Algolia call: (hits, nbHits) for a filter, capped at _PAGE_CAP."""
     payload = {
         "requests": [{
             "indexName": ALGOLIA_INDEX,
-            "params": f"filters={filters}&hitsPerPage=1000",
+            "params": f"filters={filters}&hitsPerPage={_PAGE_CAP}",
         }]
     }
     data = await fetch_json(
         session, ALGOLIA_URL, method="post", json=payload,
         headers=ALGOLIA_HEADERS, max_bytes=FEED_MAX_BYTES,
     )
-    hits = dig(data, "results.hits")
+    result = dig(data, "results")
+    result = result[0] if isinstance(result, list) and result else {}
 
-    return hits if isinstance(hits, list) else []
+    if not isinstance(result, dict):
+        return [], 0
+
+    hits = result.get("hits")
+    total = result.get("nbHits")
+
+    return (hits if isinstance(hits, list) else []), int(total or 0)
+
+
+async def _search(session, filters: str, lo: int = 0, hi: int = _TIME_END) -> List[dict]:
+    """Every hit for a filter, split by publication time when over the cap.
+
+    A range that fits in one page is read whole. A larger one is halved on
+    published_at_timestamp until each half fits, so every posting is read
+    exactly once and no page is ever requested past the cap.
+    """
+    window = f"{filters} AND published_at_timestamp>={lo} AND published_at_timestamp<{hi}"
+    hits, total = await _query(session, window)
+
+    if total <= _PAGE_CAP or hi - lo <= 1:
+        return hits
+
+    mid = (lo + hi) // 2
+    left = await _search(session, filters, lo, mid)
+    right = await _search(session, filters, mid, hi)
+
+    return left + right
 
 
 async def _resolve_org_name(session, slug: str) -> Optional[str]:

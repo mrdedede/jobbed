@@ -109,11 +109,21 @@ def linked_ats_url(html: str, base_url: str) -> Optional[str]:
         vendor = ats_from_host(url)
         parts = urlparse(url)
 
-        # An empty path is a "powered by" homepage link, never a board.
-        if (vendor and vendor != own and parts.path.strip("/")
+        if (vendor and vendor != own
                 and not _ASSET_RE.search(url)
                 and not _ASSET_HOST_RE.match(parts.hostname or "")):
-            return url
+            # An empty path is usually a "powered by" homepage link, never a
+            # board. Teamtailor is the exception: its bare host lists the jobs
+            # (devensys links only the bare host), at /jobs.
+            # Customer boards are subdomains; www.teamtailor.com is the vendor's
+            # own marketing site. A customer link to a language page (/en)
+            # shows one job, so the listing is always read from /jobs.
+            host = parts.hostname or ""
+            if vendor == ATSName.TEAMTAILOR and host.endswith(".teamtailor.com") \
+                    and not host.startswith("www."):
+                return f"{parts.scheme}://{parts.netloc}/jobs"
+            if parts.path.strip("/"):
+                return url
 
     return None
 
@@ -433,7 +443,10 @@ class Board:
 
         child = Board(self.company_name, url, session=self.session)
         await child.detect_ats()
-        jobs = await child._feed()
+        # Vendors with no public feed (Teamtailor, which needs an API key)
+        # still list jobs as anchors on their board page, so the anchor pass
+        # reads the child too. One page, no sitemap: the rule above holds.
+        jobs = await child._feed() or await child._links()
 
         if jobs:
             self.ats = child.ats

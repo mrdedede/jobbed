@@ -2127,3 +2127,26 @@ async def test_a_sitemap_posting_with_a_readable_slug_keeps_its_slug(monkeypatch
     title, _ = await sitemap._detail(None, "https://jobs.acme.test/job/hamburg-audit-assistant")
 
     assert title is None
+
+
+def test_linked_ats_url_reads_a_teamtailor_bare_host_as_its_jobs_page():
+    html = '<a href="https://devensys.teamtailor.com/">Jobs</a>'
+
+    assert linked_ats_url(html, "https://www.devensys.com/carrieres") == (
+        "https://devensys.teamtailor.com/jobs")
+
+
+async def test_linked_ats_reads_a_vendor_with_no_feed_from_its_anchors():
+    """Teamtailor has no public feed: the child board's anchors carry the list."""
+    made = board({
+        "https://www.devensys.com/carrieres": page(
+            '<a href="https://devensys.teamtailor.com/">Jobs</a>'),
+        "https://devensys.teamtailor.com/jobs": page(
+            '<a href="/jobs/8479959-stage-marketing-evenementiel-h-f">'
+            'Stage Marketing Evenementiel H F</a>'),
+    }, url="https://www.devensys.com/carrieres")
+
+    jobs = await made._linked_ats()
+
+    assert [job.title for job in jobs] == ["Stage Marketing Evenementiel H F"]
+    assert made.ats == ATSName.TEAMTAILOR

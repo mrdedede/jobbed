@@ -378,3 +378,31 @@ def test_pager_text_accepts_listing_controls(text):
 ])
 def test_pager_text_rejects_titles_and_card_controls(text):
     assert not re.search(PAGER_TEXT, text, re.I)
+
+
+async def test_a_page_that_never_answers_is_cut_off_and_the_run_goes_on(monkeypatch):
+    # content() is the call with no timeout of its own: a stuck page used to
+    # hold the whole run until its deadline killed it.
+    monkeypatch.setattr(render, "PAGE_BUDGET_S", 0.1)
+
+    class Hung(FakePage):
+        async def content(self):
+            await asyncio.Event().wait()
+
+    class HungContext(FakeContext):
+        async def new_page(self):
+            return Hung(self.browser, self)
+
+    class HungBrowser(FakeBrowser):
+        async def new_context(self, **kwargs):
+            context = await super().new_context(**kwargs)
+            context.__class__ = HungContext
+
+            return context
+
+    stuck = HungBrowser()
+
+    async with pool_with(stuck) as pool:
+        assert await pool.render("https://a.test/stuck") is None
+
+    assert all(c.closed for c in stuck.contexts)

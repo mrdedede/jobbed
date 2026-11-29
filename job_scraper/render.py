@@ -35,6 +35,15 @@ WAIT_UNTIL = "domcontentloaded"
 #: Per-page navigation ceiling in milliseconds.
 TIMEOUT_MS = 30_000
 
+#: Wall-clock ceiling in seconds for one page, load through last read. Only
+#: goto is bounded by TIMEOUT_MS; content(), evaluate() and the CDP calls are
+#: not, so one page that stops answering held a whole run until its deadline
+#: killed it (exit 124), and a killed run writes nothing. A board alone takes
+#: ~44 s, so 120 s is a stuck page, not a slow one.
+# ponytail: per-page cap only; a browser that stops answering close() can
+# still stall the cancel. Add a process-level kill if that ever shows up.
+PAGE_BUDGET_S = 120
+
 #: Pages rendered at once. Memory-bound: 1.3 GB at 4, 1.7 GB at 6 (M5).
 DEFAULT_CONTEXTS = 4
 
@@ -196,10 +205,13 @@ class RenderPool:
                     browser = await self._get_browser(stale=browser if attempt
                                                       else None)
 
-                    return await self._render_once(browser, url, on_json)
+                    return await asyncio.wait_for(
+                        self._render_once(browser, url, on_json),
+                        PAGE_BUDGET_S)
                 except Exception:
                     # Retry once, and only if the browser itself went away;
-                    # a page that just fails stays failed.
+                    # a page that just fails (or runs past PAGE_BUDGET_S,
+                    # which raises TimeoutError here) stays failed.
                     if (attempt or browser is None
                             or browser.is_connected()):
                         return None

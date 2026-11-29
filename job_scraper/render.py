@@ -55,10 +55,31 @@ CLICK_TIMEOUT_MS = 2_000
 #: "NextGen Engineer" is never mistaken for a pager.
 # ponytail: text-matched pager, English/French only; capture the listing's
 # XHR and page it over HTTP if a board defeats this.
+# The optional tail takes what sites append to the verb: "Afficher plus d'offres
+# d'emploi" (nsi) was missed when the pattern ended at "afficher plus".
 PAGER_TEXT = (r"^\s*(load more|show more|more jobs|next|voir plus"
-              r"|afficher plus|plus d.offres|suivant)\s*[›»>→]?\s*$")
-_PAGER = ('a[rel="next"], [aria-label*="next" i], '
-          f':is(button, a, [role="button"]):text-matches("{PAGER_TEXT}", "i")')
+              r"|afficher plus|plus d.offres|suivant)"
+              r"(\s+(d.offres|d.emploi|jobs?|offers?|results?|positions?|postes?))*"
+              r"\s*[›»>→]?\s*$")
+#: Finds the first visible control whose text, or aria-label, is a pager, and
+#: tags it so the caller can click it. Playwright's :text-matches did not
+#: accept the full PAGER_TEXT (nsi's "Afficher plus d'offres d'emploi" was
+#: missed while "Afficher plus" matched a hidden button), so the test runs here.
+_PAGER_JS = """(pattern) => {
+    const re = new RegExp(pattern, 'i');
+    const els = [...document.querySelectorAll(
+        'a[rel="next"], [aria-label*="next" i], button, a, [role="button"]')];
+    const hit = els.find(e => e.getClientRects().length && (
+        re.test((e.innerText || '').trim())
+        || e.getAttribute('rel') === 'next'
+        || /next/i.test(e.getAttribute('aria-label') || '')));
+
+    if (!hit) return false;
+
+    hit.setAttribute('data-jobbed-pager', '1');
+
+    return true;
+}"""
 
 #: Resource types nobody reads the listing from.
 BLOCKED_TYPES = {"image", "font", "media"}
@@ -277,6 +298,13 @@ async def _emit_json(responses: list, on_json: Callable[[str], None]) -> None:
             on_json(text)
 
 
+async def _pager(page):
+    """The visible pager locator, or None when the listing has none."""
+    found = await page.evaluate(_PAGER_JS, PAGER_TEXT)
+
+    return page.locator('[data-jobbed-pager="1"]').first if found else None
+
+
 async def _walk(page) -> list:
     """Scroll, then click a pager, until the listing stops changing.
 
@@ -296,9 +324,9 @@ async def _walk(page) -> list:
             signature = await page.evaluate(_SIGNATURE_JS)
 
             if signature == last:
-                pager = page.locator(_PAGER).first
+                pager = await _pager(page)
 
-                if not await pager.is_visible():
+                if pager is None:
                     break
 
                 await pager.click(timeout=CLICK_TIMEOUT_MS)

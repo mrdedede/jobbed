@@ -13,13 +13,14 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 from typing import Dict, List, Optional
-from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.parse import urldefrag, urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 
 from job_scraper.detector import ATS_REGISTRY, ATSDetector, ATSName, Renderer
 from job_scraper.fetching import fetch
 from job_scraper.models import Job
+from job_scraper.render import PAGER_TEXT
 from job_scraper.strategies import (
     FEEDS,
     VENDOR_SCRAPERS,
@@ -48,9 +49,25 @@ def dedupe(jobs: List[Job]) -> List[Job]:
     seen: Dict[str, Job] = {}
 
     for job in jobs:
-        seen.setdefault(urldefrag(job.url).url.rstrip("/"), job)
+        seen.setdefault(_posting_key(job.url), job)
 
     return list(seen.values())
+
+
+def _posting_key(url: str) -> str:
+    """The URL a posting is identified by: no fragment, no ?lang= switch.
+
+    nsi links every posting twice, as /o/<slug> and /o/<slug>?lang=fr, and
+    both are the same job. Other query parameters can name a different job
+    (?jid=), so only the language one is dropped.
+    """
+    parts = urlparse(urldefrag(url).url)
+    query = "&".join(
+        pair for pair in parts.query.split("&")
+        if pair and not pair.lower().startswith("lang=")
+    )
+
+    return urlunparse(parts._replace(query=query)).rstrip("/")
 
 
 #: Platforms whose boards are not scraped at all: they refuse automated
@@ -317,6 +334,13 @@ class Board:
                          self._linked_ats, self._iframes, self._rendered):
             jobs = await strategy()
 
+            # A static page can show its first jobs and leave the rest behind
+            # a "load more" control (nsi: 4 of 18). The browser has to walk
+            # that pager too, and the rendered pass is the only one that does,
+            # so it runs as well and the two lists are merged.
+            if jobs and strategy == self._links and await self._has_pager():
+                jobs = jobs + await self._rendered()
+
             if jobs:
                 self.board_jobs = dedupe(jobs)
 
@@ -528,6 +552,20 @@ class Board:
             carries a title/url-shaped record.
         """
         return await scrape_inline_json(self)
+
+    async def _has_pager(self) -> bool:
+        """Whether the served page has a control that loads more postings."""
+        if self.render is None:
+            return False
+
+        soup = BeautifulSoup(await self.get_html() or "", "html.parser")
+
+        return any(
+            re.search(PAGER_TEXT, tag.get_text(" ", strip=True), re.I)
+            for tag in soup.find_all(
+                lambda tag: tag.name in ("button", "a")
+                or tag.get("role") == "button")
+        )
 
     async def _rendered(self) -> List[Job]:
         """Anchors again, but on HTML a browser finished drawing.

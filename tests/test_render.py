@@ -1,11 +1,12 @@
 """RenderPool: bounded contexts, blocking, recovery, no real browser."""
 
 import asyncio
+import re
 
 import pytest
 
 from job_scraper import render
-from job_scraper.render import RenderPool
+from job_scraper.render import PAGER_TEXT, RenderPool
 
 pytestmark = pytest.mark.anyio
 
@@ -251,7 +252,10 @@ class PagedPage(FakePage):
     def locator(self, selector):
         return FakePager(self)
 
-    async def evaluate(self, js):
+    async def evaluate(self, js, arg=None):
+        if "data-jobbed-pager" in js:
+            return self.at + 1 < len(self.pages)
+
         return self.at
 
     async def content(self):
@@ -353,3 +357,24 @@ async def test_render_without_a_callback_still_returns_html():
     async with pool_with(browser) as pool:
         assert await pool.render("https://a.test/") == (
             "<html>https://a.test/</html>")
+
+
+@pytest.mark.parametrize("text", [
+    "Afficher plus d'offres d'emploi",
+    "Load more jobs",
+    "Voir plus",
+    "Show more",
+    "Next",
+])
+def test_pager_text_accepts_listing_controls(text):
+    assert re.search(PAGER_TEXT, text, re.I)
+
+
+@pytest.mark.parametrize("text", [
+    "NextGen Engineer",
+    "Show more details about this role",
+    "Plus d'options",
+    "Afficher plus de filtres",
+])
+def test_pager_text_rejects_titles_and_card_controls(text):
+    assert not re.search(PAGER_TEXT, text, re.I)

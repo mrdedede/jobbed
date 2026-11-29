@@ -98,6 +98,12 @@ JOB_QUERY_ID_RE = re.compile(
     re.I,
 )
 
+#: A posting filed under a bare /o/<slug> path, with no job word in it, as on
+#: nsi's careers site ("/o/account-manager-microsoft-hf"). Only used for boards
+#: with no vendor shape. "candidature" is the site's spontaneous-application
+#: page, which lists no posting.
+JOB_SLUG_O_RE = re.compile(r"^/o/(?!candidature)[^/?#]+/?$", re.I)
+
 def job_href_matches(url: str, ats: Optional[ATSName],
                       job_path: Dict[ATSName, str]) -> bool:
     """Decide whether one absolute anchor URL is job-shaped for this ATS.
@@ -128,6 +134,9 @@ def job_href_matches(url: str, ats: Optional[ATSName],
         else parts.path
     )
     query_target = f"{parts.path}?{parts.query}" if parts.query else ""
+
+    if not vendor_shape and JOB_SLUG_O_RE.search(parts.path or ""):
+        return True
 
     return bool(pattern.search(target or "")) or bool(
         query_pattern and query_pattern.search(query_target)

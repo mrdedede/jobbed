@@ -17,7 +17,9 @@ from job_scraper.strategies.inline_json import (
     scrape_json_payloads,
 )
 from job_scraper.strategies.links import JOB_PATH, scrape_links
+from job_scraper.strategies.inline_paged import scrape_inline_paged
 from job_scraper.strategies.njoyn import scrape_njoyn
+from job_scraper.strategies.oracle_recruiting import scrape_oracle_recruiting
 from job_scraper.strategies.notes import VENDOR_NOTES
 from job_scraper.strategies.sitemap import scrape_sitemap
 from job_scraper.strategies.werecruit import scrape_werecruit
@@ -53,6 +55,8 @@ __all__ = [
     "scrape_feed",
     "scrape_inline_json",
     "scrape_json_payloads",
+    "scrape_inline_paged",
+    "scrape_oracle_recruiting",
     "scrape_links",
     "scrape_njoyn",
     "scrape_sitemap",

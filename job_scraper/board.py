@@ -27,12 +27,13 @@ from job_scraper.strategies import (
     scrape_feed,
     scrape_inline_json,
     scrape_json_payloads,
+    scrape_inline_paged,
     scrape_links,
+    scrape_oracle_recruiting,
     scrape_sitemap,
     scrape_wordpress,
 )
 from job_scraper.strategies.links import read_missing_titles
-from job_scraper.strategies.inline_paged import scrape_inline_paged
 from job_scraper.urls import ats_from_host
 
 
@@ -332,7 +333,7 @@ class Board:
 
         for strategy in (self._feed, self._wordpress, self._sitemap,
                          self._ats_listing, self._links, self._inline_paged,
-                         self._inline_json,
+                         self._oracle_recruiting, self._inline_json,
                          self._linked_ats, self._iframes, self._rendered):
             jobs = await strategy()
 
@@ -548,6 +549,14 @@ class Board:
             List of Job results, or empty list if the host is not a paged one.
         """
         return await scrape_inline_paged(self)
+
+    async def _oracle_recruiting(self) -> List[Job]:
+        """Read an Oracle Fusion candidate site through its recruiting REST API.
+
+        Returns:
+            List of Job results, or empty list if this is not such a site.
+        """
+        return await scrape_oracle_recruiting(self)
 
     async def _inline_json(self) -> List[Job]:
         """Try reading postings out of an inline `<script>` JSON blob.

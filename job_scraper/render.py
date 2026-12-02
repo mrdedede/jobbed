@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from typing import Awaitable, Callable, Optional
 
 from job_scraper.fetching import polite
@@ -38,11 +39,12 @@ TIMEOUT_MS = 30_000
 #: Wall-clock ceiling in seconds for one page, load through last read. Only
 #: goto is bounded by TIMEOUT_MS; content(), evaluate() and the CDP calls are
 #: not, so one page that stops answering held a whole run until its deadline
-#: killed it (exit 124), and a killed run writes nothing. A board alone takes
-#: ~44 s, so 120 s is a stuck page, not a slow one.
+#: killed it (exit 124), and a killed run writes nothing. It must cover the
+#: load plus a full WALK_DEADLINE_S walk plus one last step, or the walk is
+#: cancelled and its pages lost; 300 s leaves that margin.
 # ponytail: per-page cap only; a browser that stops answering close() can
 # still stall the cancel. Add a process-level kill if that ever shows up.
-PAGE_BUDGET_S = 120
+PAGE_BUDGET_S = 300
 
 #: Pages rendered at once. Memory-bound: 1.3 GB at 4, 1.7 GB at 6 (M5).
 DEFAULT_CONTEXTS = 4
@@ -54,8 +56,13 @@ POLL_MS = 250
 STABLE_POLLS = 3
 SETTLE_MAX_MS = 6_000
 
-#: Listing pages walked per render, first page included.
-MAX_PAGES = 10
+#: Listing pages walked per render, first page included. A ceiling only: the
+#: walk normally ends when the pager runs out or stops changing the list.
+MAX_PAGES = 100
+
+#: Seconds the pager walk may spend on one board. Past it the walk keeps the
+#: pages it has read instead of being cancelled with nothing to show.
+WALK_DEADLINE_S = 240
 
 #: A pager click that hangs is a missing pager, not a failed render.
 CLICK_TIMEOUT_MS = 2_000
@@ -247,7 +254,8 @@ class RenderPool:
             # Every page read, not just the last: "next" replaces the list
             # where scroll and "load more" grow it. dedupe() collapses the
             # overlap the growing kind leaves behind.
-            html = await _read_settled(page)
+            html = await _read_settled(page,
+                                       time.monotonic() + WALK_DEADLINE_S)
 
             if on_json is not None:
                 await _emit_json(responses, on_json)
@@ -315,7 +323,7 @@ async def _pager(page):
     return page.locator('[data-jobbed-pager="1"]').first if found else None
 
 
-async def _walk(page) -> list:
+async def _walk(page, deadline: Optional[float] = None) -> list:
     """Scroll, then click a pager, until the listing stops changing.
 
     Returns:
@@ -329,6 +337,9 @@ async def _walk(page) -> list:
         last = await page.evaluate(_SIGNATURE_JS)
 
         for _ in range(MAX_PAGES - 1):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+
             await page.mouse.wheel(0, 4000)
             await _settle(page)
             signature = await page.evaluate(_SIGNATURE_JS)
@@ -364,13 +375,13 @@ NAVIGATION_ERRORS = ("Execution context was destroyed",
                      "page is navigating")
 
 
-async def _read_settled(page) -> str:
+async def _read_settled(page, deadline: Optional[float] = None) -> str:
     """Settle and walk the page, waiting out a navigation that interrupts it."""
     for attempt in range(NAVIGATION_RETRIES):
         try:
             await _settle(page)
 
-            return "\n".join(await _walk(page))
+            return "\n".join(await _walk(page, deadline))
         except Exception as exc:
             if (attempt == NAVIGATION_RETRIES - 1
                     or not any(m in str(exc) for m in NAVIGATION_ERRORS)):

@@ -273,6 +273,20 @@ async def test_walking_stops_at_max_pages():
     assert len(await render._walk(PagedPage(pages))) == render.MAX_PAGES
 
 
+async def test_a_walk_past_its_deadline_keeps_the_pages_it_has_read():
+    """The deadline is checked before each step: an expired one stops the walk
+    at the first page, with that page kept, instead of cancelling everything."""
+    pages = [f"p{n}" for n in range(10)]
+
+    assert await render._walk(PagedPage(pages), deadline=0.0) == ["p0"]
+
+
+async def test_a_walk_without_a_deadline_is_not_time_limited():
+    pages = [f"p{n}" for n in range(10)]
+
+    assert len(await render._walk(PagedPage(pages), deadline=None)) == 10
+
+
 async def test_a_pager_that_raises_keeps_the_pages_already_read():
     assert await render._walk(PagedPage(["p1", "p2", "p3"], fail_at=2)) == [
         "p1", "p2"]

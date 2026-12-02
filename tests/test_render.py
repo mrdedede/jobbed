@@ -158,6 +158,17 @@ async def test_n_concurrent_renders_never_exceed_n_contexts():
     assert all(c.closed for c in browser.contexts)
 
 
+async def test_a_failing_render_logs_its_cause(caplog):
+    browser = FakeBrowser()
+
+    async with pool_with(browser) as pool:
+        with caplog.at_level("WARNING", logger="job_scraper.render"):
+            assert await pool.render("https://a.test/boom") is None
+
+    assert "https://a.test/boom" in caplog.text
+    assert "attempt 1 failed" in caplog.text
+
+
 async def test_a_failing_page_returns_none_and_closes_its_context():
     browser = FakeBrowser()
 

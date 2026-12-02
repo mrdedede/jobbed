@@ -20,11 +20,14 @@ detector.Renderer -- Callable[[str], Awaitable[Optional[str]]].
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from typing import Awaitable, Callable, Optional
 
 from job_scraper.fetching import polite
+
+log = logging.getLogger(__name__)
 
 #: DOMContentLoaded, not networkidle: several boards (decathlon, casino) keep
 #: at least one connection open indefinitely -- an analytics beacon, a
@@ -215,7 +218,13 @@ class RenderPool:
                     return await asyncio.wait_for(
                         self._render_once(browser, url, on_json),
                         PAGE_BUDGET_S)
-                except Exception:
+                except Exception as exc:
+                    # Logged here, not only at the caller: the caller only
+                    # sees None, which hides whether it was a timeout, a
+                    # crashed page or a missing browser.
+                    log.warning("render attempt %d failed for %s: %s: %s",
+                                attempt + 1, url, type(exc).__name__, exc)
+
                     # Retry once, and only if the browser itself went away;
                     # a page that just fails (or runs past PAGE_BUDGET_S,
                     # which raises TimeoutError here) stays failed.

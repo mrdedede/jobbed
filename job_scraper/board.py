@@ -32,6 +32,7 @@ from job_scraper.strategies import (
     scrape_wordpress,
 )
 from job_scraper.strategies.links import read_missing_titles
+from job_scraper.strategies.inline_paged import scrape_inline_paged
 from job_scraper.urls import ats_from_host
 
 
@@ -330,7 +331,8 @@ class Board:
             return self.board_jobs
 
         for strategy in (self._feed, self._wordpress, self._sitemap,
-                         self._ats_listing, self._links, self._inline_json,
+                         self._ats_listing, self._links, self._inline_paged,
+                         self._inline_json,
                          self._linked_ats, self._iframes, self._rendered):
             jobs = await strategy()
 
@@ -538,6 +540,14 @@ class Board:
             List of Job results, or empty list if no job-like anchors found.
         """
         return await read_missing_titles(self.session, await scrape_links(self))
+
+    async def _inline_paged(self) -> List[Job]:
+        """Read a paged listing whose offers ship as an inline JSON array.
+
+        Returns:
+            List of Job results, or empty list if the host is not a paged one.
+        """
+        return await scrape_inline_paged(self)
 
     async def _inline_json(self) -> List[Job]:
         """Try reading postings out of an inline `<script>` JSON blob.

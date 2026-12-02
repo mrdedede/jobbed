@@ -30,7 +30,9 @@ _WP_JOB_TYPE = re.compile(
 
 #: WordPress caps per_page at 100. 40 pages: mercato holds 3,014 ads.
 WP_PAGE = 100
-WP_MAX_PAGES = 40
+#: A ceiling only: the walk ends on the first short page. 40 pages silently
+#: stopped Benin Digital at 4,000 of 4,127 posts (no error, no log).
+WP_MAX_PAGES = 100
 
 
 async def scrape_wordpress(board: "Board") -> List[Job]:

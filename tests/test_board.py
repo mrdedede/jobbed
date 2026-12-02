@@ -1126,6 +1126,31 @@ def wordpress_board(type_name="job", count=2, **extra):
     return board(pages, url=f"{WP_ROOT}/")
 
 
+async def test_wordpress_reads_past_forty_pages():
+    """Benin Digital has 4,127 posts over 42 pages. A 40-page ceiling stopped at
+    4,000 and reported nothing, so the walk must run until a short page."""
+    total = 4127
+    pages = {
+        f"{WP_ROOT}/": WP_BOARD_PAGE,
+        WP_TYPES: json.dumps({"job": {}}),
+    }
+
+    for page in range(1, 43):
+        chunk = [
+            {"link": f"{WP_ROOT}/job/offre-{n}/",
+             "title": {"rendered": f"Offre {n}"}}
+            for n in range((page - 1) * 100, min(page * 100, total))
+        ]
+        pages[f"{WP_ROOT}/wp-json/wp/v2/job?per_page=100&page={page}"] = json.dumps(chunk)
+
+    made = board(pages, url=f"{WP_ROOT}/")
+
+    jobs = await scrape_wordpress(made)
+
+    assert len(jobs) == total
+    assert len(made.session.requested) == 1 + 1 + 42  # root, types, pages 1-42
+
+
 async def test_wordpress_discovers_the_post_type_rather_than_guessing_it():
     """The type name is the site owner's choice: "job" here, "offres" on
     leboncoin. Both are real boards in the corpus."""

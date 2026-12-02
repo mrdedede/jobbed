@@ -244,12 +244,10 @@ class RenderPool:
                 await page.goto(url, wait_until=WAIT_UNTIL,
                                 timeout=self.timeout)
 
-            await _settle(page)
-
             # Every page read, not just the last: "next" replaces the list
             # where scroll and "load more" grow it. dedupe() collapses the
             # overlap the growing kind leaves behind.
-            html = "\n".join(await _walk(page))
+            html = await _read_settled(page)
 
             if on_json is not None:
                 await _emit_json(responses, on_json)
@@ -355,6 +353,32 @@ async def _walk(page) -> list:
         pass
 
     return snapshots
+
+
+#: Reads attempted when a page reloads itself while it is being read. Binance
+#: redirects twice in its first second; a read that lands in that gap raises.
+NAVIGATION_RETRIES = 3
+
+#: Playwright's messages for a read that races a navigation.
+NAVIGATION_ERRORS = ("Execution context was destroyed",
+                     "page is navigating")
+
+
+async def _read_settled(page) -> str:
+    """Settle and walk the page, waiting out a navigation that interrupts it."""
+    for attempt in range(NAVIGATION_RETRIES):
+        try:
+            await _settle(page)
+
+            return "\n".join(await _walk(page))
+        except Exception as exc:
+            if (attempt == NAVIGATION_RETRIES - 1
+                    or not any(m in str(exc) for m in NAVIGATION_ERRORS)):
+                raise
+
+            await page.wait_for_load_state("load", timeout=TIMEOUT_MS)
+
+    raise AssertionError("unreachable")
 
 
 async def _settle(page) -> None:

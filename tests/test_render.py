@@ -406,3 +406,63 @@ async def test_a_page_that_never_answers_is_cut_off_and_the_run_goes_on(monkeypa
         assert await pool.render("https://a.test/stuck") is None
 
     assert all(c.closed for c in stuck.contexts)
+
+
+async def test_a_read_that_races_a_navigation_is_retried_after_load():
+    # Binance-shaped: the page reloads while settle runs, then settles.
+    class Reloading(FakePage):
+        def __init__(self):
+            super().__init__(FakeBrowser(), None)
+            self.loads = 0
+            self.evaluates = 0
+
+        async def evaluate(self, js):
+            self.evaluates += 1
+            if self.evaluates == 1:
+                raise RuntimeError(
+                    "Page.evaluate: Execution context was destroyed, most "
+                    "likely because of a navigation")
+            return "stable"
+
+        async def wait_for_load_state(self, state, timeout=None):
+            self.loads += 1
+
+        async def content(self):
+            return "<html>done</html>"
+
+    page = Reloading()
+
+    assert await render._read_settled(page) == "<html>done</html>"
+    assert page.loads == 1
+
+
+async def test_a_read_error_that_is_not_a_navigation_is_not_retried():
+    class Broken(FakePage):
+        async def evaluate(self, js):
+            raise RuntimeError("something else broke")
+
+        async def wait_for_load_state(self, state, timeout=None):
+            raise AssertionError("must not wait and retry")
+
+    with pytest.raises(RuntimeError, match="something else broke"):
+        await render._read_settled(Broken(FakeBrowser(), None))
+
+
+async def test_a_page_that_keeps_navigating_gives_up_after_the_retry_limit():
+    class Forever(FakePage):
+        def __init__(self):
+            super().__init__(FakeBrowser(), None)
+            self.loads = 0
+
+        async def evaluate(self, js):
+            raise RuntimeError("page is navigating and changing the content")
+
+        async def wait_for_load_state(self, state, timeout=None):
+            self.loads += 1
+
+    page = Forever()
+
+    with pytest.raises(RuntimeError, match="navigating"):
+        await render._read_settled(page)
+
+    assert page.loads == render.NAVIGATION_RETRIES - 1

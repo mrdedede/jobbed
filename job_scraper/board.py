@@ -20,7 +20,7 @@ from bs4 import BeautifulSoup
 from job_scraper.detector import ATS_REGISTRY, ATSDetector, ATSName, Renderer
 from job_scraper.fetching import fetch
 from job_scraper.models import Job
-from job_scraper.render import PAGER_TEXT
+from job_scraper.render import PAGER_TEXT, RenderError
 from job_scraper.strategies import (
     FEEDS,
     VENDOR_SCRAPERS,
@@ -248,6 +248,9 @@ class Board:
         # read the same in no_jobs_rendered.csv.
         self.render_ran = False
         self.rendered_html: Optional[str] = None
+        # Why the browser pass failed, if it did. Set only on a RenderError,
+        # so a board that rendered an empty page has no render_error.
+        self.render_error: Optional[str] = None
 
         self.session = session
 
@@ -604,8 +607,16 @@ class Board:
             return []
 
         captured: List[str] = []
-        html = await self.render(self.url, on_json=captured.append)
-        self.render_ran, self.rendered_html = True, html
+        self.render_ran = True
+
+        try:
+            html = await self.render(self.url, on_json=captured.append)
+        except RenderError as exc:
+            self.render_error = str(exc)
+
+            return []
+
+        self.rendered_html = html
 
         if not html:
             return []

@@ -29,6 +29,14 @@ from job_scraper.fetching import polite
 
 log = logging.getLogger(__name__)
 
+
+class RenderError(Exception):
+    """A page the browser could not load or read.
+
+    Raised by RenderPool.render, so a failed render is never mistaken for a
+    page with no listings. The message names the cause.
+    """
+
 #: DOMContentLoaded, not networkidle: several boards (decathlon, casino) keep
 #: at least one connection open indefinitely -- an analytics beacon, a
 #: websocket -- so networkidle never fires and render() returns None on a
@@ -201,11 +209,14 @@ class RenderPool:
                 behind a client-side listing, which the HTML alone lacks.
 
         Returns:
-            Rendered HTML, or None if the browser is unavailable or the page
-            never loaded. Deliberately broad: Playwright raises its own error
-            tree (timeouts, missing binary, crashed page) and a renderer
-            failure has to degrade to "this page gave nothing", never take
-            down a long run.
+            Rendered HTML. An empty listing is still a result: the page
+            loaded, it just had no postings in it.
+
+        Raises:
+            RenderError: The browser is unavailable, or the page did not load
+                or read (timeouts, crashed page, navigation that never
+                settled). Callers decide whether that is a failure or just a
+                log line.
         """
         async with self._slots:
             browser = None
@@ -230,9 +241,8 @@ class RenderPool:
                     # which raises TimeoutError here) stays failed.
                     if (attempt or browser is None
                             or browser.is_connected()):
-                        return None
-
-            return None
+                        raise RenderError(
+                            f"{type(exc).__name__}: {exc}") from exc
 
     async def _render_once(self, browser, url: str,
                            on_json: Optional[Callable[[str], None]] = None

@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from job_scraper.render import RenderError
 from job_scraper.fetching import (
     decode_response,
     new_client,
@@ -1398,7 +1399,12 @@ class ATSDetector:
         if self.render is None or not result.needs_rendering:
             return result
 
-        rendered = await self.render(final_url)
+        try:
+            rendered = await self.render(final_url)
+        except RenderError:
+            # Detection falls back to the served page; the board's own browser
+            # pass decides whether a failed render counts as a failed board.
+            return result
 
         if not rendered:
             return result

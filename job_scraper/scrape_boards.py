@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import csv
 import os
+import signal
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -31,6 +32,7 @@ from job_scraper.board import Board
 from job_scraper.detector import Renderer
 from job_scraper.fetching import new_client
 from job_scraper.models import Job
+from job_scraper.render import RenderError
 
 FIELDNAMES = ["company", "title", "url", "place", "via", "ats", "description"]
 MISS_FIELDNAMES = ["company", "url", "reason", "ats", "evidence"]
@@ -95,6 +97,12 @@ async def scrape_one_board(entry: dict, client: httpx.AsyncClient,
         jobs = await board.scrape_board()
     except Exception as exc:
         return BoardResult(company, url, board, ats=None, jobs=None, error=exc)
+
+    # A failed browser pass that found nothing is a failure, not an empty
+    # board: it counts in `failed` and lands in the miss file with its cause.
+    if not jobs and board.render_error is not None:
+        return BoardResult(company, url, board, ats=board.ats, jobs=jobs,
+                           error=RenderError(board.render_error))
 
     # board.ats, not detect_ats()'s return: the feed fallback can name the
     # vendor during scraping, and the output should say which one it was.
@@ -179,6 +187,14 @@ async def scrape_boards(input_file: Optional[Path] = None,
     # silently merges boards and reports four as one.
     per_board: dict = {}
 
+    # SIGTERM cancels this coroutine; the except below keeps the rows written
+    # so far. Not on the main thread (tests), there is no signal to hook.
+    try:
+        asyncio.get_running_loop().add_signal_handler(
+            signal.SIGTERM, asyncio.current_task().cancel)
+    except (NotImplementedError, RuntimeError):
+        pass
+
     async with new_client() as client:
         gate = asyncio.Semaphore(workers)
 
@@ -221,85 +237,95 @@ async def scrape_boards(input_file: Optional[Path] = None,
         tmp_jobs = output_file.with_name(output_file.name + ".tmp")
         tmp_misses = no_jobs_file.with_name(no_jobs_file.name + ".tmp")
 
+        interrupted = False
+
         try:
-            with tmp_jobs.open("w", newline="", encoding="utf-8") as output, \
-                    tmp_misses.open("w", newline="",
-                                    encoding="utf-8") as empties:
-                # extrasaction: most strategies leave `description` blank --
-                # WTTJ is the one exception, since its posting pages are as
-                # WAF-walled as its board page and everything it has comes
-                # from the board-stage call.
-                writer = csv.DictWriter(output, fieldnames=FIELDNAMES,
-                                        extrasaction="ignore")
-                writer.writeheader()
+            try:
+                with tmp_jobs.open("w", newline="", encoding="utf-8") as output, \
+                        tmp_misses.open("w", newline="",
+                                        encoding="utf-8") as empties:
+                    # extrasaction: most strategies leave `description` blank --
+                    # WTTJ is the one exception, since its posting pages are as
+                    # WAF-walled as its board page and everything it has comes
+                    # from the board-stage call.
+                    writer = csv.DictWriter(output, fieldnames=FIELDNAMES,
+                                            extrasaction="ignore")
+                    writer.writeheader()
 
-                misses = csv.DictWriter(empties, fieldnames=MISS_FIELDNAMES)
-                misses.writeheader()
+                    misses = csv.DictWriter(empties, fieldnames=MISS_FIELDNAMES)
+                    misses.writeheader()
 
-                async def record_miss(board, company, url, exc=None) -> None:
-                    """Write one no_jobs row, never letting diagnosis end the run.
+                    async def record_miss(board, company, url, exc=None) -> None:
+                        """Write one no_jobs row, never letting diagnosis end the run.
 
-                    Broad for the same reason the scrape loop below is: this
-                    is a reporting aid, and it has no business costing anyone
-                    a run of a hundred boards.
-                    """
-                    try:
-                        reason = await diagnose.explain(board, exc)
-                        facts = await diagnose.evidence(board)
-                    except Exception as err:
-                        reason = (f"diagnosis failed: "
-                                  f"{type(err).__name__}: {err}")
-                        facts = ""
+                        Broad for the same reason the scrape loop below is: this
+                        is a reporting aid, and it has no business costing anyone
+                        a run of a hundred boards.
+                        """
+                        try:
+                            reason = await diagnose.explain(board, exc)
+                            facts = await diagnose.evidence(board)
+                        except Exception as err:
+                            reason = (f"diagnosis failed: "
+                                      f"{type(err).__name__}: {err}")
+                            facts = ""
 
-                    misses.writerow({"company": company, "url": url,
-                                     "reason": reason,
-                                     "ats": getattr(board, "ats", "") or "",
-                                     "evidence": facts})
+                        misses.writerow({"company": company, "url": url,
+                                         "reason": reason,
+                                         "ats": getattr(board, "ats", "") or "",
+                                         "evidence": facts})
 
-                # Awaited in input order, like pool.map was: every write below
-                # -- writer, misses, on_board -- stays in one task and in the
-                # same order as the sequential version, with no lock.
-                for task in tasks:
-                    result = await task
-                    company, url, board = (result.company, result.url,
-                                           result.board)
+                    # Awaited in input order, like pool.map was: every write below
+                    # -- writer, misses, on_board -- stays in one task and in the
+                    # same order as the sequential version, with no lock.
+                    for task in tasks:
+                        result = await task
+                        company, url, board = (result.company, result.url,
+                                               result.board)
 
-                    if result.error is not None:
-                        failed += 1
-                        per_board[url] = None
-                        await record_miss(board, company, url, result.error)
+                        if result.error is not None:
+                            failed += 1
+                            per_board[url] = None
+                            await record_miss(board, company, url, result.error)
 
-                        continue
-
-                    ats, jobs = result.ats, result.jobs
-                    via = jobs[0].via if jobs else "none"
-                    per_board[url] = len(jobs)
-
-                    if not jobs:
-                        await record_miss(board, company, url)
-
-                    for job in jobs:
-                        if is_junk(job.url):
-                            dropped += 1
                             continue
 
-                        writer.writerow({**asdict(job), "ats": ats or ""})
-                        total_jobs += 1
+                        ats, jobs = result.ats, result.jobs
+                        via = jobs[0].via if jobs else "none"
+                        per_board[url] = len(jobs)
 
-                for source_name, source in sources.items():
-                    jobs = await source
+                        if not jobs:
+                            await record_miss(board, company, url)
 
-                    for job in jobs:
-                        if is_junk(job.url):
-                            dropped += 1
-                            continue
+                        for job in jobs:
+                            if is_junk(job.url):
+                                dropped += 1
+                                continue
 
-                        writer.writerow({**asdict(job), "ats": source_name})
-                        total_jobs += 1
+                            writer.writerow({**asdict(job), "ats": ats or ""})
+                            total_jobs += 1
 
-                    if on_board:
-                        on_board(f"{len(jobs):4} jobs  {source_name:24} api")
+                    for source_name, source in sources.items():
+                        jobs = await source
 
+                        for job in jobs:
+                            if is_junk(job.url):
+                                dropped += 1
+                                continue
+
+                            writer.writerow({**asdict(job), "ats": source_name})
+                            total_jobs += 1
+
+                        if on_board:
+                            on_board(f"{len(jobs):4} jobs  {source_name:24} api")
+            except asyncio.CancelledError:
+                # SIGTERM (the scheduler's activeDeadlineSeconds, see main):
+                # keep the rows written so far rather than the previous
+                # run's files.
+                interrupted = True
+
+            # Reached on success and on interruption. An ordinary exception
+            # skips this and leaves the previous complete files in place.
             os.replace(tmp_jobs, output_file)
             os.replace(tmp_misses, no_jobs_file)
         finally:
@@ -316,6 +342,7 @@ async def scrape_boards(input_file: Optional[Path] = None,
         "output": output_file,
         "no_jobs": no_jobs_file,
         "per_board": per_board,
+        "interrupted": interrupted,
     }
 
 
@@ -424,6 +451,10 @@ def main() -> int:
           f"({stats['failed']} failed, {stats['dropped']} junk links dropped) "
           f"in {minutes:.1f} min -> {stats['output']}")
     print(f"boards that gave nothing -> {stats['no_jobs']}")
+
+    if stats.get("interrupted"):
+        # Partial output, kept on purpose; the rest of the boards never ran.
+        print("INTERRUPTED: SIGTERM, partial output kept", file=sys.stderr)
 
     if args.render_missed:
         # A browser pass recovers little by nature (a render pass is expensive);

@@ -6,7 +6,7 @@ import re
 import pytest
 
 from job_scraper import render
-from job_scraper.render import PAGER_TEXT, RenderPool
+from job_scraper.render import PAGER_TEXT, RenderError, RenderPool
 
 pytestmark = pytest.mark.anyio
 
@@ -163,17 +163,20 @@ async def test_a_failing_render_logs_its_cause(caplog):
 
     async with pool_with(browser) as pool:
         with caplog.at_level("WARNING", logger="job_scraper.render"):
-            assert await pool.render("https://a.test/boom") is None
+            with pytest.raises(RenderError):
+                await pool.render("https://a.test/boom")
 
     assert "https://a.test/boom" in caplog.text
     assert "attempt 1 failed" in caplog.text
 
 
-async def test_a_failing_page_returns_none_and_closes_its_context():
+async def test_a_failing_page_raises_and_closes_its_context():
     browser = FakeBrowser()
 
     async with pool_with(browser) as pool:
-        assert await pool.render("https://a.test/boom") is None
+        with pytest.raises(RenderError):
+            await pool.render("https://a.test/boom")
+
         assert await pool.render("https://a.test/ok") is not None
 
     assert all(c.closed for c in browser.contexts)
@@ -204,12 +207,13 @@ async def test_images_and_fonts_are_blocked():
     assert (image.outcome, document.outcome) == ("abort", "continue")
 
 
-async def test_a_missing_browser_degrades_to_none():
+async def test_a_missing_browser_raises_render_error():
     async def launch():
         raise ImportError("no playwright")
 
     async with RenderPool(launch=launch) as pool:
-        assert await pool.render("https://a.test/") is None
+        with pytest.raises(RenderError, match="ImportError"):
+            await pool.render("https://a.test/")
 
 
 async def test_settle_stops_at_the_ceiling_when_the_dom_never_settles():
@@ -428,7 +432,8 @@ async def test_a_page_that_never_answers_is_cut_off_and_the_run_goes_on(monkeypa
     stuck = HungBrowser()
 
     async with pool_with(stuck) as pool:
-        assert await pool.render("https://a.test/stuck") is None
+        with pytest.raises(RenderError):
+            await pool.render("https://a.test/stuck")
 
     assert all(c.closed for c in stuck.contexts)
 

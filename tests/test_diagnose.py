@@ -42,10 +42,12 @@ class FakeBoard:
     """A Board reduced to the four attributes `explain` reads."""
 
     def __init__(self, html=None, session=None, final_url=None, render=None,
-                 ats=None, rendered_html=None, render_ran=False):
+                 ats=None, rendered_html=None, render_ran=False,
+                 render_error=None):
         self.html = html
         self.rendered_html = rendered_html
         self.render_ran = render_ran
+        self.render_error = render_error
         self.session = session or FakeSession(FakeResponse())
         self.board_url = "https://example.test/careers"
         self.final_url = final_url or self.board_url
@@ -191,6 +193,14 @@ async def test_a_render_that_returned_no_page_says_so():
     board = FakeBoard(html=page(links(60)), render_ran=True)
 
     assert (await diagnose.explain(board)).startswith("render failed")
+
+
+async def test_a_render_error_names_its_cause():
+    board = FakeBoard(html=page(links(60)), render_ran=True,
+                      render_error="TimeoutError: page never answered")
+
+    assert (await diagnose.explain(board)) == (
+        "render failed: TimeoutError: page never answered")
 
 
 async def test_a_rendered_page_is_judged_not_the_served_one():

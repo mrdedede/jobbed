@@ -241,8 +241,15 @@ class RenderPool:
                     # which raises TimeoutError here) stays failed.
                     if (attempt or browser is None
                             or browser.is_connected()):
-                        raise RenderError(
-                            f"{type(exc).__name__}: {exc}") from exc
+                        if isinstance(exc, asyncio.TimeoutError):
+                            # str() of a bare TimeoutError is empty, which
+                            # left "TimeoutError: " in the logs.
+                            reason = (f"page exceeded its {PAGE_BUDGET_S} s "
+                                      f"budget")
+                        else:
+                            reason = f"{type(exc).__name__}: {exc}"
+
+                        raise RenderError(reason) from exc
 
     async def _render_once(self, browser, url: str,
                            on_json: Optional[Callable[[str], None]] = None

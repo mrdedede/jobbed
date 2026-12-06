@@ -204,7 +204,10 @@ async def scrape_boards(input_file: Optional[Path] = None,
             nonlocal done
 
             async with gate:
+                started = time.monotonic()
                 result = await scrape_one_board(entry, client, render=render)
+                # Time spent on the board itself, not waiting for the gate.
+                seconds = time.monotonic() - started
 
             # Logged on completion, not in file order, so one slow board
             # can't hold back the progress of the ones behind it.
@@ -212,13 +215,13 @@ async def scrape_boards(input_file: Optional[Path] = None,
 
             if on_board:
                 if result.error is not None:
-                    on_board(f"[{done}/{len(boards)}] FAIL   "
+                    on_board(f"[{done}/{len(boards)}] FAIL   {seconds:6.1f}s  "
                              f"{result.company}: {result.error}")
                 else:
                     jobs = result.jobs
                     via = jobs[0].via if jobs else "none"
                     on_board(f"[{done}/{len(boards)}] {len(jobs):4} jobs  "
-                             f"{result.company:24} "
+                             f"{seconds:6.1f}s  {result.company:24} "
                              f"{result.ats or 'unknown':16} via {via}")
 
             return result
@@ -334,6 +337,12 @@ async def scrape_boards(input_file: Optional[Path] = None,
             for task in (*tasks, *sources.values()):
                 task.cancel()
 
+            # Cancelled is not finished: a board still inside a browser call
+            # must end before the pool closes under it, or Playwright reports
+            # "Target closed" for a task nobody awaits.
+            await asyncio.gather(*tasks, *sources.values(),
+                                 return_exceptions=True)
+
     return {
         "boards": len(boards),
         "jobs": total_jobs,
@@ -377,6 +386,9 @@ def render_candidates(path: Optional[Path] = None) -> List[dict]:
         return [{"company": row["company"], "url": row["url"]}
                 for row in csv.DictReader(handle)
                 if (row.get("reason") or "").startswith(JS_SHELL_REASONS)]
+
+
+_interrupted = False
 
 
 def main() -> int:
@@ -444,10 +456,20 @@ def main() -> int:
                 await pool.aclose()
 
     started = time.monotonic()
-    stats = asyncio.run(run())
+
+    # Not asyncio.run: its shutdown waits up to 300 s for worker threads
+    # still parsing HTML, which held the summary back after a SIGTERM. Those
+    # threads are still joined at interpreter exit, after the summary is out.
+    loop = asyncio.new_event_loop()
+
+    try:
+        stats = loop.run_until_complete(run())
+    finally:
+        loop.close()
 
     minutes = (time.monotonic() - started) / 60
-    print(f"\n{stats['jobs']} postings from {stats['boards']} boards "
+    print(f"\n{stats['jobs']} postings from {len(stats.get('per_board', {}))} of "
+          f"{stats['boards']} boards processed "
           f"({stats['failed']} failed, {stats['dropped']} junk links dropped) "
           f"in {minutes:.1f} min -> {stats['output']}")
     print(f"boards that gave nothing -> {stats['no_jobs']}")
@@ -455,6 +477,8 @@ def main() -> int:
     if stats.get("interrupted"):
         # Partial output, kept on purpose; the rest of the boards never ran.
         print("INTERRUPTED: SIGTERM, partial output kept", file=sys.stderr)
+        global _interrupted
+        _interrupted = True
 
     if args.render_missed:
         # A browser pass recovers little by nature (a render pass is expensive);
@@ -474,4 +498,14 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+
+    # An interrupted run has written its output and summary. A worker thread
+    # still parsing HTML would otherwise hold the process open until it ends
+    # (sys.exit joins it), and the scheduler's timeout would wait on it.
+    if _interrupted:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+
+    sys.exit(code)

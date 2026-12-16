@@ -32,6 +32,8 @@ def no_request_delay(monkeypatch):
     """
     monkeypatch.setattr(fetching, "REQUEST_DELAY", 0)
     monkeypatch.setattr(fetching, "RETRY_BACKOFF", 0)
+    monkeypatch.setattr(fetching, "RETRY_429_WAITS", (0, 0, 0))
+    monkeypatch.setattr(fetching, "WORKDAY_DELAY", 0)
 
 
 @pytest.fixture(autouse=True)

@@ -87,6 +87,18 @@ RETRY_BACKOFF = 0.5
 #: Ceiling on a server's Retry-After, so one host cannot park a worker.
 MAX_RETRY_AFTER = 30
 
+#: Waits after a 429 that carries no Retry-After. Probe, 2026-12-10: a 30 s
+#: pause cleared most Workday 429s, a 5 s pause did not. Untested beyond 30 s.
+RETRY_429_WAITS = (5, 15, 30)
+
+#: Workday gives every tenant its own host but one rate limit across them:
+#: two tenants in parallel already drew 429s. All *.myworkdayjobs.com hosts
+#: share one bucket, one request at a time.
+WORKDAY_SUFFIX = ".myworkdayjobs.com"
+WORKDAY_KEY = "*.myworkdayjobs.com"
+WORKDAY_SLOTS = 1
+WORKDAY_DELAY = 1.0
+
 DEFAULT_TIMEOUT = 20
 
 #: certifi's roots plus the intermediates some servers forget to send.
@@ -129,10 +141,11 @@ def new_client(headers: Optional[Dict[str, str]] = None) -> httpx.AsyncClient:
 
 
 class _Host:
-    """Politeness state for one host."""
+    """Politeness state for one host, or one shared bucket of hosts."""
 
-    def __init__(self) -> None:
-        self.slots = asyncio.Semaphore(PER_HOST)
+    def __init__(self, slots: int, delay: float) -> None:
+        self.slots = asyncio.Semaphore(slots)
+        self.delay = delay
         self.next_at = 0.0
 
 
@@ -159,18 +172,29 @@ def _gate() -> _Gate:
     return found
 
 
+def _bucket_key(hostname: str) -> str:
+    """The politeness key: the shared Workday bucket, else the hostname."""
+    return WORKDAY_KEY if hostname.endswith(WORKDAY_SUFFIX) else hostname
+
+
 @contextlib.asynccontextmanager
 async def polite(url: str):
     """Hold a per-host slot and the global one, spacing hosts' requests out."""
     gate = _gate()
-    host = gate.hosts.setdefault(urlparse(url).hostname or "", _Host())
+    key = _bucket_key(urlparse(url).hostname or "")
+
+    if key not in gate.hosts:
+        gate.hosts[key] = (_Host(WORKDAY_SLOTS, WORKDAY_DELAY)
+                           if key == WORKDAY_KEY else _Host(PER_HOST, REQUEST_DELAY))
+
+    host = gate.hosts[key]
 
     # Host first: a worker queued behind a busy host must not sit on one of
     # the global slots while other hosts could use it.
     async with host.slots, gate.total:
         now = time.monotonic()
         wait = host.next_at - now
-        host.next_at = max(now, host.next_at) + REQUEST_DELAY
+        host.next_at = max(now, host.next_at) + host.delay
 
         if wait > 0:
             await asyncio.sleep(wait)
@@ -184,6 +208,12 @@ def _retry_wait(response: httpx.Response, attempt: int) -> float:
 
     if header.isdigit():
         return min(int(header), MAX_RETRY_AFTER)
+
+    # 429 waits only on Workday: its limit is shared across tenants, and other
+    # hosts' 429s cleared fast enough on the short schedule.
+    if (response.status_code == 429
+            and _bucket_key(response.request.url.host) == WORKDAY_KEY):
+        return RETRY_429_WAITS[min(attempt, len(RETRY_429_WAITS) - 1)]
 
     return RETRY_BACKOFF * 2 ** attempt
 

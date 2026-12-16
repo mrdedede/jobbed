@@ -224,3 +224,17 @@ def test_the_shared_context_trusts_the_bundled_intermediates():
                for cert in fetching.SSL_CONTEXT.get_ca_certs()]
 
     assert "GlobalSign GCC R6 AlphaSSL CA 2025" in issuers
+
+
+def test_429_waits_the_long_schedule_only_on_workday(monkeypatch):
+    monkeypatch.setattr(fetching, "RETRY_429_WAITS", (5, 15, 30))
+    monkeypatch.setattr(fetching, "RETRY_BACKOFF", 0.5)
+
+    def response(url):
+        return httpx.Response(429, request=httpx.Request("POST", url))
+
+    workday = response("https://visa.wd5.myworkdayjobs.com/wday/cxs/visa/Visa/jobs")
+    other = response("https://a.test/jobs")
+
+    assert [fetching._retry_wait(workday, n) for n in range(3)] == [5, 15, 30]
+    assert fetching._retry_wait(other, 0) == 0.5

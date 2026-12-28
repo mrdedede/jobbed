@@ -13,22 +13,27 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 from typing import Dict, List, Optional
-from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.parse import urldefrag, urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 
 from job_scraper.detector import ATS_REGISTRY, ATSDetector, ATSName, Renderer
 from job_scraper.fetching import fetch
 from job_scraper.models import Job
+from job_scraper.render import PAGER_TEXT, RenderError
 from job_scraper.strategies import (
     FEEDS,
     VENDOR_SCRAPERS,
     scrape_feed,
     scrape_inline_json,
+    scrape_json_payloads,
+    scrape_inline_paged,
     scrape_links,
+    scrape_oracle_recruiting,
     scrape_sitemap,
     scrape_wordpress,
 )
+from job_scraper.strategies.links import read_missing_titles
 from job_scraper.urls import ats_from_host
 
 
@@ -46,9 +51,25 @@ def dedupe(jobs: List[Job]) -> List[Job]:
     seen: Dict[str, Job] = {}
 
     for job in jobs:
-        seen.setdefault(urldefrag(job.url).url.rstrip("/"), job)
+        seen.setdefault(_posting_key(job.url), job)
 
     return list(seen.values())
+
+
+def _posting_key(url: str) -> str:
+    """The URL a posting is identified by: no fragment, no ?lang= switch.
+
+    nsi links every posting twice, as /o/<slug> and /o/<slug>?lang=fr, and
+    both are the same job. Other query parameters can name a different job
+    (?jid=), so only the language one is dropped.
+    """
+    parts = urlparse(urldefrag(url).url)
+    query = "&".join(
+        pair for pair in parts.query.split("&")
+        if pair and not pair.lower().startswith("lang=")
+    )
+
+    return urlunparse(parts._replace(query=query)).rstrip("/")
 
 
 #: Platforms whose boards are not scraped at all: they refuse automated
@@ -107,11 +128,21 @@ def linked_ats_url(html: str, base_url: str) -> Optional[str]:
         vendor = ats_from_host(url)
         parts = urlparse(url)
 
-        # An empty path is a "powered by" homepage link, never a board.
-        if (vendor and vendor != own and parts.path.strip("/")
+        if (vendor and vendor != own
                 and not _ASSET_RE.search(url)
                 and not _ASSET_HOST_RE.match(parts.hostname or "")):
-            return url
+            # An empty path is usually a "powered by" homepage link, never a
+            # board. Teamtailor is the exception: its bare host lists the jobs
+            # (devensys links only the bare host), at /jobs.
+            # Customer boards are subdomains; www.teamtailor.com is the vendor's
+            # own marketing site. A customer link to a language page (/en)
+            # shows one job, so the listing is always read from /jobs.
+            host = parts.hostname or ""
+            if vendor == ATSName.TEAMTAILOR and host.endswith(".teamtailor.com") \
+                    and not host.startswith("www."):
+                return f"{parts.scheme}://{parts.netloc}/jobs"
+            if parts.path.strip("/"):
+                return url
 
     return None
 
@@ -125,10 +156,29 @@ IFRAME_NOISE = (
     "linkedin.com", "embedly.com", "addtoany.com", "stripe.com",
     "captcha-delivery.com", "company-target.com", "tree-nation.com",
     "hs-sites",
+    # Found in the 48-page iframe probe: review and social widgets, marketing
+    # and form tools, login pages, media players, a map embed, and a
+    # Framer/design-tool editor. None of them ever held a listing.
+    "trustpilot.com", "twitter.com", "facebook.com", "instagram.com",
+    "tiktok.com", "soundcloud.com", "spotify.com", "gstatic.com",
+    "googleapis.com", "hubspot.com", "pipedrive.com", "typeform.com",
+    "tally.so", "jotform.com", "calendly.com", "pardot.com", "marketo.com",
+    "mktoweb.com", "wistia.com", "framer.com", "ausha.co", "atlist.com",
+    "login.microsoftonline.com",
 )
 
 #: Listing iframes followed per board. Each costs a detection and a fetch.
 MAX_IFRAMES = 3
+
+#: Listing page per ATS, for platforms whose homepage lists few or no postings.
+#: Talentsoft pages hold 10 postings each, and the pager (?page=N&LCID=1036)
+#: wraps after the last one, so the walk stops when a page adds nothing new.
+ATS_LISTING_PATHS = {
+    ATSName.TALENTSOFT: "/offre-de-emploi/liste-toutes-offres.aspx",
+}
+#: Pages walked per listing: 1,000 postings at 10 a page. Ministère's pager
+#: was still producing new postings at page 100, so this cap is hit there.
+MAX_LISTING_PAGES = 100
 
 
 def listing_iframes(html: str, base_url: str) -> List[str]:
@@ -198,6 +248,9 @@ class Board:
         # read the same in no_jobs_rendered.csv.
         self.render_ran = False
         self.rendered_html: Optional[str] = None
+        # Why the browser pass failed, if it did. Set only on a RenderError,
+        # so a board that rendered an empty page has no render_error.
+        self.render_error: Optional[str] = None
 
         self.session = session
 
@@ -282,9 +335,17 @@ class Board:
             return self.board_jobs
 
         for strategy in (self._feed, self._wordpress, self._sitemap,
-                         self._links, self._inline_json, self._linked_ats,
-                         self._iframes, self._rendered):
+                         self._ats_listing, self._links, self._inline_paged,
+                         self._oracle_recruiting, self._inline_json,
+                         self._linked_ats, self._iframes, self._rendered):
             jobs = await strategy()
+
+            # A static page can show its first jobs and leave the rest behind
+            # a "load more" control (nsi: 4 of 18). The browser has to walk
+            # that pager too, and the rendered pass is the only one that does,
+            # so it runs as well and the two lists are merged.
+            if jobs and strategy == self._links and await self._has_pager():
+                jobs = jobs + await self._rendered()
 
             if jobs:
                 self.board_jobs = dedupe(jobs)
@@ -348,6 +409,45 @@ class Board:
 
         return []
 
+    async def _ats_listing(self) -> List[Job]:
+        """Read every page of a detected ATS's listing, until the pager runs out.
+
+        Returns:
+            Homepage links plus every listing page's postings, deduplicated by
+            URL. Empty if this board's ATS has no listing path.
+        """
+        path = ATS_LISTING_PATHS.get(self.ats)
+
+        if not path:
+            return []
+
+        # The homepage's own links come first: a listing page can lack a posting
+        # the homepage shows (Ministère: one of its postings is on the homepage
+        # only). This strategy runs ahead of _links, so it must carry them.
+        jobs: List[Job] = await scrape_links(self)
+        seen = {job.url for job in jobs}
+
+        for number in range(1, MAX_LISTING_PAGES + 1):
+            # Page 1 as the site links it from its own navigation; later pages
+            # as its pager does. Checked on five Talentsoft tenants.
+            query = "?all=1&mode=layer" if number == 1 else (
+                f"?page={number}&LCID=1036")
+            html = await fetch(self.session, urljoin(self.url, path + query))
+
+            if not html:
+                break
+
+            new = [job for job in await scrape_links(self, html=html)
+                   if job.url not in seen]
+
+            if not new:
+                break
+
+            seen.update(job.url for job in new)
+            jobs.extend(new)
+
+        return jobs
+
     async def _linked_ats(self) -> List[Job]:
         """The ATS the page links or embeds, read through its vendor path.
 
@@ -373,7 +473,10 @@ class Board:
 
         child = Board(self.company_name, url, session=self.session)
         await child.detect_ats()
-        jobs = await child._feed()
+        # Vendors with no public feed (Teamtailor, which needs an API key)
+        # still list jobs as anchors on their board page, so the anchor pass
+        # reads the child too. One page, no sitemap: the rule above holds.
+        jobs = await child._feed() or await child._links()
 
         if jobs:
             self.ats = child.ats
@@ -440,7 +543,23 @@ class Board:
         Returns:
             List of Job results, or empty list if no job-like anchors found.
         """
-        return await scrape_links(self)
+        return await read_missing_titles(self.session, await scrape_links(self))
+
+    async def _inline_paged(self) -> List[Job]:
+        """Read a paged listing whose offers ship as an inline JSON array.
+
+        Returns:
+            List of Job results, or empty list if the host is not a paged one.
+        """
+        return await scrape_inline_paged(self)
+
+    async def _oracle_recruiting(self) -> List[Job]:
+        """Read an Oracle Fusion candidate site through its recruiting REST API.
+
+        Returns:
+            List of Job results, or empty list if this is not such a site.
+        """
+        return await scrape_oracle_recruiting(self)
 
     async def _inline_json(self) -> List[Job]:
         """Try reading postings out of an inline `<script>` JSON blob.
@@ -455,6 +574,20 @@ class Board:
             carries a title/url-shaped record.
         """
         return await scrape_inline_json(self)
+
+    async def _has_pager(self) -> bool:
+        """Whether the served page has a control that loads more postings."""
+        if self.render is None:
+            return False
+
+        soup = BeautifulSoup(await self.get_html() or "", "html.parser")
+
+        return any(
+            re.search(PAGER_TEXT, tag.get_text(" ", strip=True), re.I)
+            for tag in soup.find_all(
+                lambda tag: tag.name in ("button", "a")
+                or tag.get("role") == "button")
+        )
 
     async def _rendered(self) -> List[Job]:
         """Anchors again, but on HTML a browser finished drawing.
@@ -473,8 +606,17 @@ class Board:
         if self.render is None:
             return []
 
-        html = await self.render(self.url)
-        self.render_ran, self.rendered_html = True, html
+        captured: List[str] = []
+        self.render_ran = True
+
+        try:
+            html = await self.render(self.url, on_json=captured.append)
+        except RenderError as exc:
+            self.render_error = str(exc)
+
+            return []
+
+        self.rendered_html = html
 
         if not html:
             return []
@@ -484,8 +626,17 @@ class Board:
         # under a browser has to stay visibly distinct from one that does not.
         jobs = [
             replace(job, via="rendered")
-            for job in await scrape_links(self, html=html)
+            for job in await read_missing_titles(
+                self.session, await scrape_links(self, html=html))
         ]
+
+        # The page's own JSON requests, when the anchors gave nothing. Same
+        # via: the browser is what fetched them, so "rendered" is still true.
+        if not jobs:
+            jobs = [
+                replace(job, via="rendered")
+                for job in scrape_json_payloads(self, captured)
+            ]
 
         # Some embeds exist only once scripts run (Lille Métropole's Gestmax
         # frame). The frame itself is fetched plainly, so the child's `via`

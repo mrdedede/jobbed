@@ -1126,6 +1126,31 @@ def wordpress_board(type_name="job", count=2, **extra):
     return board(pages, url=f"{WP_ROOT}/")
 
 
+async def test_wordpress_reads_past_forty_pages():
+    """Benin Digital has 4,127 posts over 42 pages. A 40-page ceiling stopped at
+    4,000 and reported nothing, so the walk must run until a short page."""
+    total = 4127
+    pages = {
+        f"{WP_ROOT}/": WP_BOARD_PAGE,
+        WP_TYPES: json.dumps({"job": {}}),
+    }
+
+    for page in range(1, 43):
+        chunk = [
+            {"link": f"{WP_ROOT}/job/offre-{n}/",
+             "title": {"rendered": f"Offre {n}"}}
+            for n in range((page - 1) * 100, min(page * 100, total))
+        ]
+        pages[f"{WP_ROOT}/wp-json/wp/v2/job?per_page=100&page={page}"] = json.dumps(chunk)
+
+    made = board(pages, url=f"{WP_ROOT}/")
+
+    jobs = await scrape_wordpress(made)
+
+    assert len(jobs) == total
+    assert len(made.session.requested) == 1 + 1 + 42  # root, types, pages 1-42
+
+
 async def test_wordpress_discovers_the_post_type_rather_than_guessing_it():
     """The type name is the site owner's choice: "job" here, "offres" on
     leboncoin. Both are real boards in the corpus."""
@@ -1527,12 +1552,17 @@ class FakeRenderer:
     suite exercises the wiring without Playwright installed.
     """
 
-    def __init__(self, html=None):
+    def __init__(self, html=None, json_bodies=()):
         self.html = html
+        self.json_bodies = list(json_bodies)
         self.calls = []
 
-    async def __call__(self, url: str):
+    async def __call__(self, url: str, on_json=None):
         self.calls.append(url)
+
+        if on_json is not None:
+            for body in self.json_bodies:
+                on_json(body)
 
         return self.html
 
@@ -1582,6 +1612,43 @@ async def test_rendered_via_is_not_links_so_a_browser_only_board_stays_visible()
     )
 
     assert all(job.via == "rendered" for job in await made.scrape_board())
+
+
+#: A listing the page's own XHR returned: no anchors anywhere in the DOM.
+LISTING_JSON = (
+    '{"jobs": [{"title": "Chef de projet", "location": "Lyon",'
+    ' "url": "/offres/8142223"},'
+    ' {"title": "Dev senior", "location": "Paris",'
+    ' "url": "/offres/8142224"}]}'
+)
+#: The same page's menu data: title/url pairs with no posting fields.
+MENU_JSON = '{"nav": [{"name": "Accueil", "url": "/"}]}'
+
+
+async def test_a_listing_that_only_arrives_as_json_is_recovered():
+    """The browser saw the listing as an XHR body, not as anchors."""
+    made = board(
+        {"https://acme.fr/jobs": SHELL_PAGE},
+        render=FakeRenderer(SHELL_PAGE, json_bodies=[LISTING_JSON, MENU_JSON]),
+    )
+
+    jobs = await made.scrape_board()
+
+    assert [job.title for job in jobs] == ["Chef de projet", "Dev senior"]
+    assert all(job.via == "rendered" for job in jobs)
+    assert jobs[0].url == "https://acme.fr/offres/8142223"
+
+
+async def test_json_is_not_read_when_the_anchors_already_gave_jobs():
+    made = board(
+        {"https://acme.fr/jobs": SHELL_PAGE},
+        render=FakeRenderer(BOARD_PAGE, json_bodies=[LISTING_JSON]),
+    )
+
+    jobs = await made.scrape_board()
+
+    assert [job.title for job in jobs] == ["Chef de projet", "Dev senior"]
+    assert all(job.url.startswith("https://acme.fr/jobs/") for job in jobs)
 
 
 async def test_a_failed_render_yields_nothing_rather_than_raising():
@@ -1930,3 +1997,181 @@ async def test_wttj_gives_up_quietly_with_no_slug_in_the_url():
     )
 
     assert await scrape_wttj(made) == []
+
+
+async def test_widget_and_form_iframes_are_never_followed():
+    """Measured on 48 pages: a frame that is a review, form or player widget
+    never holds a listing, and each one costs a detection and a fetch."""
+    from job_scraper.board import listing_iframes
+
+    html = page(
+        "<iframe src='https://widget.trustpilot.com/trustboxes/x'></iframe>"
+        "<iframe src='https://webforms.pipedrive.com/f/abc'></iframe>"
+        "<iframe src='https://app.hubspot.com/feedback'></iframe>"
+        "<iframe src='https://player.ausha.co/index.html?showId=1'></iframe>"
+        "<iframe src='https://apply.workable.com/acme/'></iframe>"
+    )
+
+    assert listing_iframes(html, "https://acme.fr/jobs") == [
+        "https://apply.workable.com/acme/"
+    ]
+
+
+TALENTSOFT_HOME = page(
+    "<a href='/offre-de-emploi/ma-selection-offres.aspx'>Ma sélection</a>"
+)
+TALENTSOFT_LIST = page(
+    "<a href='/offre-de-emploi/emploi-agent-de-restauration-h-f_6323.aspx'>"
+    "Agent de restauration H/F</a>"
+    "<a href='/offre-de-emploi/emploi-charge-d-operation_6324.aspx'>"
+    "Chargé d'opération</a>"
+)
+
+
+async def test_a_talentsoft_board_reads_its_listing_page_when_the_home_has_none():
+    from job_scraper.detector import ATSName
+
+    made = board(
+        {
+            "https://rge.test/accueil.aspx": TALENTSOFT_HOME,
+            "https://rge.test/offre-de-emploi/liste-toutes-offres.aspx"
+            "?all=1&mode=layer": TALENTSOFT_LIST,
+        },
+        ats=ATSName.TALENTSOFT,
+        url="https://rge.test/accueil.aspx",
+    )
+
+    jobs = await made.scrape_board()
+
+    assert [job.title for job in jobs] == [
+        "Agent de restauration H/F", "Chargé d'opération"
+    ]
+    assert all(job.via == "links" for job in jobs)
+
+
+async def test_the_listing_page_is_fetched_only_for_its_own_ats():
+    """Any other ATS must not spend a request on a Talentsoft path."""
+    from job_scraper.detector import ATSName
+
+    made = board(
+        {"https://acme.test/careers": page("<p>nothing</p>")},
+        ats=ATSName.LEVER,
+        url="https://acme.test/careers",
+    )
+
+    assert await made._ats_listing() == []
+    assert made.session.requested == []
+
+
+async def test_the_talentsoft_pager_is_followed_until_it_wraps():
+    """Measured on five tenants: page 1 holds 10 postings and the pager goes on
+    to page 2; past the last page it wraps back to page 1, which adds nothing."""
+    from job_scraper.detector import ATSName
+
+    base = "https://rge.test/offre-de-emploi/liste-toutes-offres.aspx"
+    made = board(
+        {
+            "https://rge.test/accueil.aspx": TALENTSOFT_HOME,
+            base + "?all=1&mode=layer": TALENTSOFT_LIST,
+            base + "?page=2&LCID=1036": page(
+                "<a href='/offre-de-emploi/emploi-page-two_7001.aspx'>Page two</a>"),
+            base + "?page=3&LCID=1036": TALENTSOFT_LIST,
+        },
+        ats=ATSName.TALENTSOFT,
+        url="https://rge.test/accueil.aspx",
+    )
+
+    jobs = await made.scrape_board()
+
+    assert [job.title for job in jobs] == [
+        "Agent de restauration H/F", "Chargé d'opération", "Page two"
+    ]
+
+
+AVANADE_POSTING = (
+    "<html><head><title>Sales Lead - Resources | Avanade</title>"
+    "<meta property='og:title' content='Sales Lead - Resources'></head>"
+    "<body><h1>Ignored heading</h1></body></html>"
+)
+
+
+async def test_an_anchor_without_a_label_takes_the_title_its_posting_states():
+    """Avanade's job-details links carry no text; the slug is an id there."""
+    from job_scraper.detector import ATSName
+
+    made = board(
+        {
+            "https://av.test/career/search-jobs": page(
+                "<a href='/en/career/job-details/R00342275'></a>"),
+            "https://av.test/en/career/job-details/R00342275": AVANADE_POSTING,
+        },
+        ats=ATSName.AVATURE,
+        url="https://av.test/career/search-jobs",
+    )
+
+    jobs = await made.scrape_board()
+
+    assert [job.title for job in jobs] == ["Sales Lead - Resources"]
+
+
+def test_page_title_prefers_json_ld_then_og_then_h1_and_ignores_site_suffix():
+    from job_scraper.strategies.sitemap import is_id_title, page_title
+
+    jsonld = ("<script type='application/ld+json'>"
+              '{"@type": "JobPosting", "title": "Chef de projet"}</script>')
+
+    assert page_title(page(jsonld + AVANADE_POSTING)) == "Chef de projet"
+    assert page_title(AVANADE_POSTING) == "Sales Lead - Resources"
+    assert page_title(page("<h1>Ingénieur</h1>")) == "Ingénieur"
+    assert page_title(page("")) is None
+    assert is_id_title("R00342275") and is_id_title("1384519833")
+    assert is_id_title("") and not is_id_title("Comptable")
+
+
+async def test_a_sitemap_posting_with_an_id_slug_reads_the_page_heading(monkeypatch):
+    from job_scraper.strategies import sitemap
+
+    async def fake_fetch(session, url):
+        return page("<h1>Account Manager H/F</h1>")
+
+    monkeypatch.setattr(sitemap, "fetch", fake_fetch)
+
+    title, _ = await sitemap._detail(None, "https://jobs.acme.test/job/R5048332")
+
+    assert title == "Account Manager H/F"
+
+
+async def test_a_sitemap_posting_with_a_readable_slug_keeps_its_slug(monkeypatch):
+    from job_scraper.strategies import sitemap
+
+    async def fake_fetch(session, url):
+        return page("<h1>Careers at Acme</h1>")
+
+    monkeypatch.setattr(sitemap, "fetch", fake_fetch)
+
+    title, _ = await sitemap._detail(None, "https://jobs.acme.test/job/hamburg-audit-assistant")
+
+    assert title is None
+
+
+def test_linked_ats_url_reads_a_teamtailor_bare_host_as_its_jobs_page():
+    html = '<a href="https://devensys.teamtailor.com/">Jobs</a>'
+
+    assert linked_ats_url(html, "https://www.devensys.com/carrieres") == (
+        "https://devensys.teamtailor.com/jobs")
+
+
+async def test_linked_ats_reads_a_vendor_with_no_feed_from_its_anchors():
+    """Teamtailor has no public feed: the child board's anchors carry the list."""
+    made = board({
+        "https://www.devensys.com/carrieres": page(
+            '<a href="https://devensys.teamtailor.com/">Jobs</a>'),
+        "https://devensys.teamtailor.com/jobs": page(
+            '<a href="/jobs/8479959-stage-marketing-evenementiel-h-f">'
+            'Stage Marketing Evenementiel H F</a>'),
+    }, url="https://www.devensys.com/carrieres")
+
+    jobs = await made._linked_ats()
+
+    assert [job.title for job in jobs] == ["Stage Marketing Evenementiel H F"]
+    assert made.ats == ATSName.TEAMTAILOR

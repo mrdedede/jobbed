@@ -92,7 +92,9 @@ async def _cause(board, exc: Optional[BaseException]) -> str:
     # board was rendered, so judging it again says nothing new.
     if board.render_ran:
         if board.rendered_html is None:
-            return "render failed: the browser returned no page"
+            why = board.render_error or "the browser returned no page"
+
+            return f"render failed: {why}"
 
         return await asyncio.to_thread(_after_render, board.rendered_html,
                                        board.ats, board.url)

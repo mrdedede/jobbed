@@ -1,10 +1,15 @@
 """Where scrape_boards gets its boards from: the DB by default, a CSV on
 request, or a list handed in."""
 
+import asyncio
+
 import pytest
 
 from db import boards as db_boards
 from job_scraper import scrape_boards, paths
+from job_scraper.board import Board
+from job_scraper.models import Job
+from job_scraper.render import RenderError
 
 pytestmark = pytest.mark.anyio
 
@@ -111,6 +116,76 @@ async def test_a_good_scrape_replaces_the_files_and_leaves_no_tmp(
 
     assert out.read_text(encoding="utf-8").startswith("company,")
     assert not list(tmp_path.glob("*.tmp"))
+
+
+async def test_a_sigterm_keeps_the_rows_written_so_far(scraped, tmp_path,
+                                                       monkeypatch):
+    async def one(entry, client, render=None):
+        if entry["company"] == "slow":
+            await asyncio.sleep(3600)
+
+        job = Job(company="fast", title="t", url="https://fast.test/1",
+                  place="", via="links", description="")
+        board = type("B", (), {})()
+
+        return scrape_boards.BoardResult(
+            entry["company"], entry["url"], board, ats="x", jobs=[job],
+            error=None)
+
+    monkeypatch.setattr(scrape_boards, "scrape_one_board", one)
+    out = tmp_path / "jobs.csv"
+    run = asyncio.create_task(scrape_boards.scrape_boards(
+        boards=[{"company": "fast", "url": "http://fast/jobs"},
+                {"company": "slow", "url": "http://slow/jobs"}],
+        output_file=out))
+
+    await asyncio.sleep(0.2)
+    run.cancel()
+    stats = await run
+
+    assert stats["interrupted"] is True
+    assert "https://fast.test/1" in out.read_text(encoding="utf-8")
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+async def test_a_render_that_raises_is_a_failed_board(monkeypatch):
+    async def boom(url, on_json=None):
+        raise RenderError("TimeoutError: page never answered")
+
+    async def detect(self):
+        return None
+
+    async def scrape(self):
+        return await self._rendered()
+
+    monkeypatch.setattr(Board, "detect_ats", detect)
+    monkeypatch.setattr(Board, "scrape_board", scrape)
+
+    result = await scrape_boards.scrape_one_board(
+        {"company": "x", "url": "https://x.test/"}, None, render=boom)
+
+    assert isinstance(result.error, RenderError)
+    assert "page never answered" in str(result.error)
+
+
+async def test_an_empty_render_is_an_empty_board_not_a_failure(monkeypatch):
+    async def blank(url, on_json=None):
+        return ""
+
+    async def detect(self):
+        return None
+
+    async def scrape(self):
+        return await self._rendered()
+
+    monkeypatch.setattr(Board, "detect_ats", detect)
+    monkeypatch.setattr(Board, "scrape_board", scrape)
+
+    result = await scrape_boards.scrape_one_board(
+        {"company": "x", "url": "https://x.test/"}, None, render=blank)
+
+    assert result.error is None
+    assert result.jobs == []
 
 
 def test_junk_links_are_recognised():

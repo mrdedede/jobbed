@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, List, Optional
 from urllib.parse import urldefrag, urljoin
 
 from bs4 import BeautifulSoup
 
 from job_scraper.detector import ATSName
+from job_scraper.fetching import fetch
 from job_scraper.models import Job
+from job_scraper.strategies.sitemap import is_id_title, page_title
 from job_scraper.urls import job_href_matches, title_from_url
 
 if TYPE_CHECKING:
@@ -45,7 +50,10 @@ JOB_PATH: Dict[ATSName, str] = {
     # have no feed: the generic shape needs a job word straight after a slash,
     # so "externaljobs" never matches it and Avature postings are missed
     # outright rather than merely scraped loosely.
-    ATSName.AVATURE: r"/externaljobs/jobdetail/\d+",
+    # Two tenant path shapes: the Avature default, and the custom
+    # /job-details/<id> that Avanade runs (ids are alphanumeric there).
+    ATSName.AVATURE: (r"(?:/externaljobs/jobdetail/\d+"
+                      r"|/job-details/[A-Za-z0-9]+)(?:[/?#]|$)"),
     # Trailing ids are /{req}/{tracking} and both are numeric. Requiring only
     # the first also matched /44408/UnderstandingRecruitmentFraud, a policy
     # page sitting at a posting-shaped URL.
@@ -65,7 +73,13 @@ JOB_PATH: Dict[ATSName, str] = {
     # /<offer id>/<lang id>/<slug> with no job word at all (Loire-Atlantique,
     # Strasbourg). Safe only because it is gated on a detected Gestmax board.
     ATSName.GESTMAX: r"^/\d+/\d+/[^/?#]+",
+    # /<company>/<job slug>-<id>/ (Stellar on jobs.gohire.io). The job word is
+    # absent, so the generic shape misses every posting; gated on detection.
+    ATSName.GOHIRE: r"^/[^/?#]+/[^/?#]+-\d+/?$",
 }
+
+#: GoHire's "Posted 16 October, 2026" suffix on each posting label.
+GOHIRE_POSTED = re.compile(r"\s*Posted \d{1,2} [A-Za-z]+, \d{4}$")
 
 #: An anchor label shorter than this is a chevron or a badge, not a job title.
 MIN_TITLE = 3
@@ -225,6 +239,11 @@ async def scrape_links(board: "Board", html: Optional[str] = None) -> List[Job]:
         if title.casefold().rstrip(" .>→") in SKIP_TITLES:
             title = ""
 
+        # GoHire labels every posting "<title> Posted <date>"; the date is not
+        # part of the title and would be kept in it otherwise.
+        if board.ats == ATSName.GOHIRE:
+            title = GOHIRE_POSTED.sub("", title)
+
         url = urljoin(base, tag["href"].strip())
 
         # A link back to the page we are already on is navigation, not a
@@ -252,3 +271,40 @@ async def scrape_links(board: "Board", html: Optional[str] = None) -> List[Job]:
         ))
 
     return jobs
+
+
+#: Postings read in full to replace an empty or id-only title: one request
+#: each, so capped per board.
+MAX_TITLE_READS = 200
+
+
+async def read_missing_titles(session, jobs: List[Job]) -> List[Job]:
+    """Replace empty or id-only titles with the title each posting page states.
+
+    Anchors that carry no label (Avanade's job-details links) fall back to the
+    URL slug, which is an id there. The posting page names the job.
+
+    Args:
+        session: Shared httpx.AsyncClient.
+        jobs: Jobs from scrape_links, in order.
+
+    Returns:
+        The same jobs, in order, with titles read where the page had one.
+    """
+    targets = [i for i, job in enumerate(jobs)
+               if is_id_title(job.title)][:MAX_TITLE_READS]
+
+    if not targets:
+        return jobs
+
+    pages = await asyncio.gather(*(fetch(session, jobs[i].url)
+                                   for i in targets))
+    out = list(jobs)
+
+    for i, html in zip(targets, pages):
+        title = await asyncio.to_thread(page_title, html) if html else None
+
+        if title:
+            out[i] = replace(jobs[i], title=title)
+
+    return out

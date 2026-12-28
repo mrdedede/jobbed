@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from job_scraper.render import RenderError
 from job_scraper.fetching import (
     decode_response,
     new_client,
@@ -40,7 +41,10 @@ ATS_CAP = 100
 MAX_ELEMENTS = 20_000
 MAX_ANCHORS = 500
 
-_SCRIPT_URL_RE = re.compile(r"""https?://[^\s"'<>\\)]+""")
+# Brackets are excluded: inline JS regex literals like https://[a-z0-9-]+ match
+# this scan, and urlparse rejects them ("Invalid IPv6 URL"), which aborted the
+# whole detection for the board.
+_SCRIPT_URL_RE = re.compile(r"""https?://[^\s"'<>\\)\[\]]+""")
 
 # Generic web infrastructure: CDNs, analytics, consent, social. Used only to
 # keep the unknown-vendor report readable; never affects scoring.
@@ -552,6 +556,7 @@ class ATSName(StrEnum):
     RADANCY = auto()
     AVATURE = auto()
     HIBOB = auto()
+    GOHIRE = auto()
     SOFTGARDEN = auto()
     NJOYN = auto()
     DIGITALRECRUITERS = auto()
@@ -1155,6 +1160,12 @@ ATS_REGISTRY: Tuple[ATS, ...] = (
         terms=("avature",),
     ),
     ATS(
+        name=ATSName.GOHIRE,
+        hosts=("gohire.io",),
+        assets=("gohire.io",),
+        terms=("gohire",),
+    ),
+    ATS(
         name=ATSName.HIBOB,
         hosts=("careers.hibob.com",),
         assets=("hibob.com",),
@@ -1248,7 +1259,9 @@ KNOWN_DOMAINS: frozenset = frozenset(
 # failing a test run.
 
 
-Renderer = Callable[[str], Awaitable[Optional[str]]]
+# Takes the URL, and optionally on_json to receive the page's JSON responses.
+# Callers that pass only the URL (the detector) get the HTML alone.
+Renderer = Callable[..., Awaitable[Optional[str]]]
 
 
 #: What the detector introduces itself as. Per request, not per client: the
@@ -1386,7 +1399,12 @@ class ATSDetector:
         if self.render is None or not result.needs_rendering:
             return result
 
-        rendered = await self.render(final_url)
+        try:
+            rendered = await self.render(final_url)
+        except RenderError:
+            # Detection falls back to the served page; the board's own browser
+            # pass decides whether a failed render counts as a failed board.
+            return result
 
         if not rendered:
             return result

@@ -725,3 +725,15 @@ async def test_detect_reports_a_non_html_body_and_an_http_error():
 
     assert "Non-HTML" in pdf.error
     assert gone.error and gone.detected_ats is None
+
+
+def test_regex_literal_in_inline_script_does_not_crash(detector):
+    """A JS regex like https://[a-z]+ is not a URL and must not abort detection."""
+    html = (
+        "<html><body><script>var re = /https:\\/\\/[a-zA-Z0-9-]+/;"
+        "</script></body></html>"
+    )
+
+    result = detector.detect_html(html, "https://www.valiuz.com/carriere")
+
+    assert result.detected_ats is None

@@ -22,3 +22,6 @@ temp/
 
 # Certificates
 job_scraper/intermediates.pem
+
+# Environments
+.env

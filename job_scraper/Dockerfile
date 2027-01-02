@@ -41,15 +41,13 @@ CMD ["python", "-m", "job_scraper.scrape_postings", "--ingest"]
 
 FROM ingest AS scrape
 
-ARG PLAYWRIGHT_VERSION=1.66.1
-
 # Chromium and its system libraries are installed as root, into a path both
 # users can read, then the image drops back to the unprivileged user.
 USER root
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 # libatomic1: Playwright's bundled Node needs it and the slim image lacks it.
 RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
-    && pip install --no-cache-dir playwright==${PLAYWRIGHT_VERSION} \
+    && pip install --no-cache-dir -r job_scraper/requirements-render.txt \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 

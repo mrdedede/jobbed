@@ -3,10 +3,10 @@
 Optional by design. Nothing in the scraper imports this module at startup --
 only the `--render` flag does, and Playwright itself is imported when the
 first page is rendered. A machine with no browser installed runs the rest of
-the project unchanged, which is the constraint requirements.txt records.
+the project unchanged, which is the constraint requirements-render.txt records.
 
-Install (not in requirements.txt):
-    pip install playwright && playwright install chromium
+Install (not part of the default requirements):
+    pip install -r job_scraper/requirements-render.txt && playwright install chromium
 
 Usage:
     async with RenderPool() as pool:

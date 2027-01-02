@@ -1,40 +1,13 @@
-# Runtime dependencies. Pinned to the versions this was developed against.
-httpx==0.28.1
-beautifulsoup4==4.12.3
-
-# Added with the Postgres / FastAPI / LLM-gateway work. Pinned to what the
-# tests ran against; see pyproject.toml for the floors.
-sqlalchemy==2.1.3
-alembic==1.20.0
-fastapi==0.142.2
-uvicorn==0.52.1
-psycopg[binary]==3.3.6
-python-dotenv==1.2.4
-anthropic==0.121.0
-prometheus-fastapi-instrumentator==8.1.0
-bcrypt==5.0.0
-PyJWT==2.15.1
-
-# job_scraper/filters.py only, and there it earns its place: both filters are
-# vectorised str.count/str.contains over the whole frame plus a seeded
-# groupby().sample() for the per-company exemption cap, which is a real loop
-# and a real reservoir sample in plain Python. (The claim this comment used to
-# make -- "scrape_boards.py only, to write one CSV that csv.DictWriter would
-# also write" -- was false: scrape_boards does not import pandas.)
-pandas==2.2.3
+# Local development: everything the three services need, plus the tooling.
+# Add or bump a runtime package in its module's file, not here. pip refuses to
+# install if two modules pin different versions of the same package.
+-r api/requirements.txt
+-r llm_gateway/requirements.txt
+-r job_scraper/requirements.txt
 
 # Development.
 pytest==8.3.4
 flake8==7.1.1
 
-# A JS renderer stays deliberately unpinned and uninstalled, and
-# scrape_boards.py must keep running on a machine with no browser. The seam is
-# now wired -- job_scraper/render.py, reached only via --render, which imports
-# playwright inside the flag branch -- but it stays an opt-in extra, never a
-# hard requirement. The generic and API-discovery strategies were measured
-# against the fixture corpus first: listing-page JSON-LD (0 of 34 boards),
-# JOB_PATH tuning (the misses have no anchors to match), link pagination (1 of
-# 5 multi-page boards), and Algolia key lifting (1 board, no key) were each
-# rejected on the numbers. Rendering is what is left.
-#
-# playwright        # opt-in: --render only. Then: playwright install chromium
+# Opt-in JS rendering (--render) is not installed by default:
+#   pip install -r job_scraper/requirements-render.txt && playwright install chromium

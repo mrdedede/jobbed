@@ -1,0 +1,13 @@
+# A JS renderer is pinned here but not part of any default install, and
+# scrape_boards.py must keep running on a machine with no browser. The seam is
+# now wired -- job_scraper/render.py, reached only via --render, which imports
+# playwright inside the flag branch -- but it stays an opt-in extra, never a
+# hard requirement. The generic and API-discovery strategies were measured
+# against the fixture corpus first: listing-page JSON-LD (0 of 34 boards),
+# JOB_PATH tuning (the misses have no anchors to match), link pagination (1 of
+# 5 multi-page boards), and Algolia key lifting (1 board, no key) were each
+# rejected on the numbers. Rendering is what is left.
+#
+# Used by the Dockerfile's scrape stage, on top of requirements.txt. Locally:
+#   pip install -r job_scraper/requirements-render.txt && playwright install chromium
+playwright==1.66.1

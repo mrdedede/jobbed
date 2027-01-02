@@ -24,7 +24,7 @@ PyJWT==2.15.1
 pandas==2.2.3
 
 # Development.
-pytest==8.3.4
+pytest==9.0.3
 flake8==7.1.1
 
 # A JS renderer stays deliberately unpinned and uninstalled, and
